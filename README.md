@@ -37,8 +37,10 @@ Requirements:
   libx265 instead). Where torch finds no CUDA GPU, or ffmpeg does not list the encoder the command would use
   (`hevc_nvenc`, or `libx265` with `--cpu-encoder`), the command stops with a usage error before it reads, writes or
   downloads anything (an encoder that ffmpeg lists can still fail to start, if the GPU or its driver lacks NVENC).
-  The reference's sound is copied into the MP4 output unchanged, so uncompressed PCM sound needs ffmpeg 6.1 or newer,
-  the first whose MP4 muxer takes it.
+  The reference's sound is copied into the MP4 output unchanged, so it must be one an MP4 can hold: uncompressed PCM of
+  16 or 24 bits needs ffmpeg 6.1 or newer, the first whose MP4 muxer takes it, and some sounds, such as WMA, A-law or
+  8-bit PCM, cannot go into an MP4 at all. `stabilize` does not check this before it starts, and such a run fails at its
+  final join.
 
 The base package needs numpy, torch and torchvision. The extras add what the other parts need:
 
