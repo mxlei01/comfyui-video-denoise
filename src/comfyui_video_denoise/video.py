@@ -1,0 +1,745 @@
+"""Reading and writing video with ffmpeg.
+
+Frames move between ffmpeg and torch as 16-bit RGB (``rgb48le``), so 10-bit sources keep their precision. Frame
+numbers always count decoded frames in presentation order, from 0.
+
+torch is imported only by the functions that make or take tensors, so the metrics (which fork worker processes)
+can use this module without loading torch.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import glob
+import json
+import os
+import re
+import secrets
+import subprocess
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from itertools import pairwise
+from pathlib import Path
+from typing import TYPE_CHECKING, Self
+
+import numpy as np
+
+if TYPE_CHECKING:
+    import torch
+
+# A filter that tags frames as Rec.709 video (primaries, transfer, matrix and limited range); it changes no pixel. The
+# writers here end their filter chains with it, after the scale filter that converts to that matrix and range: the
+# encoder takes the tags from the frames into the stream, and the muxer writes them into the container. Output options
+# cannot do this on every ffmpeg: from 7.1 on, an encode ignores -color_primaries and -color_trc, and the MOV and MP4
+# muxers write a colr atom only when the primaries, transfer and matrix are all set.
+TAG_BT709 = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+
+# Container colour tags for Rec.709 video, for stream copies (which pass no filter), such as the join of segments.
+BT709_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+
+# HEVC Main 10 on NVENC with its slowest, highest-quality preset (p7, tune hq), 80 Mbps VBR with peaks of 100 Mbps:
+# a high bitrate for 1080p at up to 60 fps. Larger frames may need more; pass other encoder arguments for those.
+NVENC_HEVC = [
+    "-c:v",
+    "hevc_nvenc",
+    "-profile:v",
+    "main10",
+    "-preset",
+    "p7",
+    "-tune",
+    "hq",
+    "-rc",
+    "vbr",
+    "-b:v",
+    "80M",
+    "-maxrate",
+    "100M",
+    "-bufsize",
+    "160M",
+    "-tag:v",
+    "hvc1",
+]
+
+# A CPU fallback with the same container tags, for machines without NVENC (and the tests).
+X265_MAIN10 = [
+    "-c:v",
+    "libx265",
+    "-preset",
+    "medium",
+    "-crf",
+    "12",
+    "-tag:v",
+    "hvc1",
+    "-x265-params",
+    "log-level=error",
+]
+
+# Filter chain that converts 16-bit RGB to 10-bit 4:2:0 video-range Rec.709 and tags it so.
+TO_P010 = f"scale=out_color_matrix=bt709:out_range=tv,format=p010le,{TAG_BT709}"
+
+# Longest select expression one ffmpeg call gets: Linux takes at most 128 KiB in one argument.
+MAX_SELECT = 100_000
+
+
+@dataclass(frozen=True)
+class VideoInfo:
+    """Size, length and rate of a video stream."""
+
+    width: int
+    height: int
+    frames: int
+    fps: str  # as ffprobe reports it, e.g. "60000/1001"
+
+
+def probe(path: str | os.PathLike) -> VideoInfo:
+    """Read the first video stream's size, frame count (from the container) and frame rate.
+
+    The size is the one ffmpeg decodes to: width and height are swapped for a stream rotated by 90 or 270 degrees,
+    as ffmpeg turns its frames upright.
+
+    Raises:
+        ValueError: "ffprobe cannot read <path>: <reason>", with ffprobe's reason (such as "No such file or
+            directory", "Is a directory" or "Invalid data found when processing input"), if ffprobe fails on the
+            file; "<path> has no video stream", if it reads the file and finds none (an audio file, for example).
+
+    """
+    r = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,nb_frames,r_frame_rate:stream_side_data=rotation",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode:  # ffprobe's last line gives the reason, after the path
+        last = (r.stderr.strip().splitlines() or [f"ffprobe exited with status {r.returncode}"])[-1]
+        raise ValueError(f"ffprobe cannot read {path}: {last.removeprefix(f'{path}: ')}")
+    streams = json.loads(r.stdout).get("streams", [])
+    if not streams:
+        raise ValueError(f"{path} has no video stream")
+    s = streams[0]
+    frames = int(s["nb_frames"]) if s.get("nb_frames", "N/A").isdigit() else count_frames(path)
+    width, height = int(s["width"]), int(s["height"])
+    if any(round(d.get("rotation", 0)) % 180 == 90 for d in s.get("side_data_list", [])):
+        width, height = height, width
+    return VideoInfo(width, height, frames, s["r_frame_rate"])
+
+
+def count_frames(path: str | os.PathLike) -> int:
+    """Count the video packets in a file (-1 if ffprobe cannot read it). Exact for intra and inter codecs alike."""
+    r = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        return int(r.stdout.strip())
+    except ValueError:
+        return -1
+
+
+def ffmpeg_has(kind: str, name: str) -> bool:
+    """Return whether the ffmpeg on the ``PATH`` lists the filter or encoder ``name``; some builds leave some out.
+
+    An encoder that is listed may still fail to start, as NVENC does without an NVIDIA GPU and driver.
+
+    Args:
+        kind: ``"filters"`` or ``"encoders"``, the list ffmpeg prints with ``-filters`` or ``-encoders``.
+        name: the filter or encoder, such as ``"drawtext"`` or ``"hevc_nvenc"``.
+
+    Raises:
+        FileNotFoundError: if there is no ffmpeg on the ``PATH``.
+
+    """
+    listed = subprocess.run(["ffmpeg", "-hide_banner", f"-{kind}"], capture_output=True, text=True, check=False).stdout
+    return re.search(rf"^\s*\S+\s+{re.escape(name)}\s", listed, re.MULTILINE) is not None
+
+
+def _file_name(path: str | os.PathLike) -> str:
+    """Return the name of the file ffmpeg opens for ``path``: its file protocol reads ``file:NAME`` as ``NAME``."""
+    return os.fsdecode(path).removeprefix("file:")
+
+
+def _same_file(a: str | os.PathLike, b: str | os.PathLike) -> bool:
+    """Return whether ``a`` and ``b``, as ffmpeg opens them, are one local file, as :func:`check_output` compares them.
+
+    False when either is not a file here, such as a URL or a file that does not exist.
+
+    """
+    a, b = _file_name(a), _file_name(b)
+    return os.path.isfile(a) and os.path.isfile(b) and os.path.samefile(a, b)
+
+
+def check_output(
+    path: str | os.PathLike, inputs: Iterable[str | os.PathLike] = (), *, suffix: str | None = None
+) -> None:
+    """Check that the output file ``path`` ends in ``suffix`` and is none of ``inputs``, which writing it would replace.
+
+    The names are compared as ffmpeg opens them, by the files they are (``os.path.samefile``), not by how they are
+    spelled: ``./ref.mp4`` is ``ref.mp4``, and so are a link to it and ``file:ref.mp4``. An input is compared only
+    when it and ``path`` are both files here; one that is not a local file, such as a URL or another of ffmpeg's
+    protocols, is not.
+
+    Args:
+        path: the file to be written.
+        inputs: the files that are read.
+        suffix: the ending the name must have, in lower case with its dot, such as ``".mp4"``; None takes any.
+
+    Raises:
+        ValueError: "<path> does not end in <suffix>" (in any letter case); "<path> is one of the inputs, which it
+            would replace".
+
+    """
+    if suffix is not None and Path(path).suffix.lower() != suffix:
+        raise ValueError(f"{path} does not end in {suffix}")
+    if any(_same_file(path, p) for p in inputs):
+        raise ValueError(f"{path} is one of the inputs, which it would replace")
+
+
+def read_frames(path: str | os.PathLike, first: int, n: int, width: int, height: int) -> torch.Tensor:
+    """Decode frames ``first .. first+n-1`` as float32 RGB in 0..1, shape (n, height, width, 3), on the CPU."""
+    import torch
+
+    vf = f"trim=start_frame={first}:end_frame={first + n},setpts=PTS-STARTPTS"
+    output = ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-"]
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-vf", vf, *output],
+        capture_output=True,
+        check=True,
+    ).stdout
+    a = np.frombuffer(raw, np.uint16).reshape(-1, height, width, 3)
+    if len(a) != n:
+        raise RuntimeError(f"{path}: got {len(a)} frames from {first}, expected {n}")
+    return torch.from_numpy(a.astype(np.float32) / 65535.0)
+
+
+def _select_terms(frames: Sequence[int]) -> list[tuple[str, int]]:
+    """Describe increasing frame numbers as ffmpeg expression terms, one per run of frames with a constant step.
+
+    Returns:
+        Each term, with the number of frames it selects.
+
+    """
+    terms = []
+    i = 0
+    while i < len(frames):
+        a, j, step = frames[i], i + 1, 1
+        if j < len(frames):
+            step = frames[j] - a
+            while j < len(frames) and frames[j] - frames[j - 1] == step:
+                j += 1
+        if j - i < 3:  # one frame, or two that may begin a longer run with another step
+            terms.append((f"eq(n\\,{a})", 1))
+            i += 1
+        else:
+            every = "" if step == 1 else f"*not(mod(n-{a}\\,{step}))"
+            terms.append((f"between(n\\,{a}\\,{frames[j - 1]}){every}", j - i))
+            i = j
+    return terms
+
+
+def read_rgb8(path: str | os.PathLike, frames: Sequence[int], width: int, height: int) -> np.ndarray:
+    """Decode the listed frames as uint8 RGB, shape (len(frames), H, W, 3).
+
+    Runs of frames with a constant step are one term each of ffmpeg's frame selection; a list that still gives an
+    expression too long for one ffmpeg call is read in several calls.
+
+    Args:
+        path: the video.
+        frames: frame numbers, strictly increasing and from 0; an empty list gives no frames.
+        width: frame width.
+        height: frame height.
+
+    Returns:
+        The frames, in the listed order.
+
+    Raises:
+        ValueError: if the frame numbers repeat, go down or are negative.
+        RuntimeError: if the file ends before the last listed frame.
+
+    """
+    if len(frames) == 0:
+        return np.empty((0, height, width, 3), np.uint8)
+    if frames[0] < 0 or any(b <= a for a, b in pairwise(frames)):
+        raise ValueError("frame numbers must be strictly increasing and from 0")
+    chunks: list[list[str]] = []  # the terms of each ffmpeg call
+    counts: list[int] = []  # the frames each call selects, after which ffmpeg stops instead of decoding on
+    size = 0
+    for term, count in _select_terms(frames):
+        if not chunks or size + 1 + len(term) > MAX_SELECT:
+            chunks.append([])
+            counts.append(0)
+            size = -1  # no "+" before the first term
+        chunks[-1].append(term)
+        counts[-1] += count
+        size += 1 + len(term)
+    parts = []
+    for chunk, count in zip(chunks, counts, strict=True):
+        raw = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-vf",
+                f"select='{'+'.join(chunk)}'",
+                "-fps_mode",
+                "passthrough",
+                "-frames:v",
+                str(count),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ],
+            capture_output=True,
+            check=True,
+        ).stdout
+        parts.append(np.frombuffer(raw, np.uint8).reshape(-1, height, width, 3))
+    a = parts[0] if len(parts) == 1 else np.concatenate(parts)
+    if len(a) != len(frames):
+        raise RuntimeError(f"{path}: got {len(a)} of the {len(frames)} listed frames")
+    return a
+
+
+def write_prores(frames: torch.Tensor, path: str | os.PathLike, fps: str) -> None:
+    """Write (n, H, W, 3) frames in 0..1 as ProRes 422 HQ 10-bit with Rec.709 tags.
+
+    The frames may be on any device, and may require grad: each is detached and taken to the CPU before it is
+    converted.
+
+    Raises:
+        RuntimeError: "ffmpeg failed writing <path>", if ffmpeg fails, also when it exits before it has taken every
+            frame (as for a folder that does not exist; ffmpeg's own message is on stderr). Whatever happens, its
+            input is closed and it is waited for.
+
+    """
+    import torch
+
+    n, height, width, _ = frames.shape
+    p = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb48le",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            fps,
+            "-i",
+            "-",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "3",
+            "-pix_fmt",
+            "yuv422p10le",
+            "-vf",
+            f"scale=out_color_matrix=bt709:out_range=tv,{TAG_BT709}",
+            str(path),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    assert p.stdin is not None
+    broken = False
+    try:
+        for i in range(n):
+            x = (frames[i].detach().cpu().clamp(0, 1) * 65535.0 + 0.5).to(torch.int32).numpy()
+            p.stdin.write(x.astype(np.uint16).tobytes())
+        p.stdin.close()
+    except BrokenPipeError:  # ffmpeg exited before it took every frame
+        broken = True
+    finally:
+        with contextlib.suppress(BrokenPipeError):  # bytes still buffered for an ffmpeg that is gone
+            p.stdin.close()
+        status = p.wait()
+    if broken or status:
+        raise RuntimeError(f"ffmpeg failed writing {path}")
+
+
+def retag_bt709(path: str | os.PathLike) -> None:
+    """Retag a ProRes file as Rec.709 in place (stream copy; the pixels are untouched).
+
+    ComfyUI's CreateVideo/SaveVideo tag ProRes as sRGB although the pixels are Rec.709 video, which makes players
+    and editing applications show a contrast shift. The retagged copy is written next to the file under a name of
+    its own (``<stem>.<pid>.<random>.retag<suffix>``) and then moved over it, so no other file next to it is touched.
+
+    Raises:
+        subprocess.CalledProcessError: if ffmpeg fails, as for a file that is not ProRes. The file is left as it was,
+            and the copy is removed.
+
+    """
+    path = Path(path)
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}.{secrets.token_hex(4)}.retag{path.suffix}")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(path),
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-bsf:v",
+                "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt709",
+                str(tmp),
+            ],
+            check=True,
+        )
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)  # still there only when ffmpeg or the move failed
+
+
+def _remove_orphans(out: str) -> None:
+    """Delete the temporary files of :func:`decode_luma` into ``out`` whose writing process no longer runs."""
+    for tmp in glob.glob(f"{glob.escape(out)}.*.*.tmp.npy"):
+        pid = tmp[len(out) + 1 :].split(".", 1)[0]
+        if not pid.isdigit():
+            continue
+        try:
+            os.kill(int(pid), 0)  # signal 0 only checks that the process exists
+        except ProcessLookupError:
+            with contextlib.suppress(FileNotFoundError):  # another decode may have removed it first
+                os.remove(tmp)
+        except PermissionError:  # a process of another user: it runs
+            pass
+
+
+def _holds_luma(out: str, n: int, height: int, width: int) -> bool:
+    """Return whether the file ``out`` holds a whole uint16 array of shape (n, height, width), as a luma cache does.
+
+    Only the array's header is read, and the file's length checked against it. A file NumPy cannot read as one array
+    (such as one cut short) holds none.
+
+    """
+    try:
+        a = np.load(out, mmap_mode="r")
+    # NumPy raises errors of many types for a file it cannot map as one array (EOFError, OverflowError, TypeError,
+    # ValueError, tokenize.TokenError, zipfile.BadZipFile, ...): whatever the error, such a file is no usable cache
+    except Exception:
+        return False
+    if not isinstance(a, np.ndarray):  # an .npz archive, which keeps its file open
+        a.close()
+        return False
+    return a.shape == (n, height, width) and a.dtype == np.uint16
+
+
+def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, height: int, first: int, n: int) -> None:
+    """Cache the luma of frames ``first .. first+n-1`` as 10-bit values in a .npy file, shape (n, H, W) uint16.
+
+    Skipped when ``out`` exists, is newer than ``path`` and holds an array of that shape and type; any other file
+    there (of another shape or type, cut short, or no array at all) is decoded again. Each decode writes a temporary
+    file of its own in the folder of ``out`` (``<out>.<pid>.<random>.tmp.npy``) and then moves it into place, so an
+    interrupted decode never leaves a short cache behind and decodes of the same cache at the same time do not write
+    one file. The temporary files of decodes whose process is gone (killed, or cut off by a power failure) are deleted
+    by the next decode of ``out``. A bare file name goes in the current folder.
+    """
+    out = str(out)
+    _remove_orphans(out)
+    if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(path) and _holds_luma(out, n, height, width):
+        return
+    if os.path.dirname(out):
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+    # one yuv422p10le frame: the luma plane, then two chroma planes of half the width, rounded up for an odd width
+    fs = (width + 2 * ((width + 1) // 2)) * height * 2
+    tmp = f"{out}.{os.getpid()}.{secrets.token_hex(4)}.tmp.npy"
+    try:
+        arr = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.uint16, shape=(n, height, width))
+        # setpts restarts the timestamps after the cut; without it ffmpeg pads the gap with copies of the first frame
+        vf = ["-vf", f"trim=start_frame={first},setpts=PTS-STARTPTS"] if first else []
+        p = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                *vf,
+                "-fps_mode",
+                "passthrough",
+                "-frames:v",
+                str(n),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv422p10le",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+            bufsize=fs * 2,
+        )
+        assert p.stdout is not None
+        got = 0
+        while got < n:
+            b = p.stdout.read(fs)
+            if len(b) < fs:
+                break
+            arr[got] = np.frombuffer(b, np.uint16)[: width * height].reshape(height, width)
+            got += 1
+        p.stdout.close()
+        p.wait()
+        arr.flush()
+        del arr
+        if got != n:
+            raise RuntimeError(f"{path}: decoded {got} frames from {first}, expected {n}")
+        os.replace(tmp, out)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)  # still there only when the decode failed
+
+
+class StreamFrames:
+    """A sequential ffmpeg decoder that looks like an (N, H, W, 3) tensor read in increasing frame order.
+
+    Args:
+        path: the video.
+        n: number of frames in the file to expose (ffmpeg stops after them; frames past it are never read).
+        width: frame width.
+        height: frame height.
+        first: the frame of the file that becomes index 0 (to resume part-way through a file).
+        threads: decoder threads.
+
+    """
+
+    def __init__(
+        self, path: str | os.PathLike, n: int, width: int, height: int, first: int = 0, threads: int = 8
+    ) -> None:
+        """Start the decoder."""
+        self.shape = (n - first, height, width, 3)
+        self.width, self.height, self.next = width, height, 0
+        skip = ["-vf", f"trim=start_frame={first},setpts=PTS-STARTPTS"] if first else []
+        self.p = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-threads",
+                str(threads),
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0",
+                *skip,
+                "-fps_mode",
+                "passthrough",
+                "-frames:v",
+                str(n - first),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb48le",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+            bufsize=width * height * 6 * 2,
+        )
+
+    def __len__(self) -> int:
+        """Return the number of frames exposed."""
+        return self.shape[0]
+
+    def __getitem__(self, i: int) -> torch.Tensor:
+        """Frame ``i`` as float32 RGB in 0..1, (H, W, 3). Frames must be requested in order, each once."""
+        import torch
+
+        if i != self.next:
+            raise RuntimeError(f"frames must be read in order: asked {i}, next is {self.next}")
+        fs = self.width * self.height * 6
+        assert self.p.stdout is not None
+        b = self.p.stdout.read(fs)
+        if len(b) < fs:
+            raise RuntimeError(f"decoder ended at frame {i}")
+        self.next += 1
+        return torch.from_numpy(
+            np.frombuffer(b, np.uint16).reshape(self.height, self.width, 3).astype(np.float32) / 65535.0
+        )
+
+    def close(self) -> None:
+        """Stop the decoder."""
+        if self.p.stdout:
+            self.p.stdout.close()
+        self.p.wait()
+
+    def __enter__(self) -> Self:
+        """Return the reader; the decoder stops when the ``with`` block ends."""
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """Stop the decoder."""
+        self.close()
+
+
+class SegmentWriter:
+    """Encode frames into numbered segment files that are only kept once complete.
+
+    Frames ``a .. b-1`` go to ``<a>-<b>.partial.mp4`` in ``seg_dir``; when the segment's last frame is written, its
+    frame count is verified and it is renamed to ``<a>-<b>.mp4``. A crash therefore loses at most one segment.
+
+    Args:
+        seg_dir: folder for the segment files.
+        width: frame width.
+        height: frame height.
+        fps: frame rate, e.g. "60000/1001".
+        n: total frames in the video (the last segment ends there).
+        seg_len: frames per segment.
+        encoder: ffmpeg video encoder arguments (default: HEVC Main 10 on NVENC).
+        log: where progress messages go.
+
+    """
+
+    def __init__(
+        self,
+        seg_dir: Path,
+        width: int,
+        height: int,
+        fps: str,
+        n: int,
+        seg_len: int,
+        encoder: Sequence[str] = NVENC_HEVC,
+        log: Callable[[str], None] = print,
+    ) -> None:
+        """Prepare the writer (no encoder runs until the first frame arrives)."""
+        self.dir, self.width, self.height, self.fps, self.n, self.len = seg_dir, width, height, fps, n, seg_len
+        self.encoder, self.log = list(encoder), log
+        self.enc: subprocess.Popen | None = None
+        self.a = self.b = self.next = 0
+        self.tmp = seg_dir / "unused"
+
+    def _open(self, t: int) -> None:
+        self.a, self.b, self.next = t, min(t + self.len, self.n), t
+        self.tmp = self.dir / f"{self.a:06d}-{self.b:06d}.partial.mp4"
+        self.enc = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb48le",
+                "-s",
+                f"{self.width}x{self.height}",
+                "-r",
+                self.fps,
+                "-i",
+                "-",
+                "-an",
+                "-vf",
+                TO_P010,
+                *self.encoder,
+                "-movflags",
+                "+faststart",
+                str(self.tmp),
+            ],
+            stdin=subprocess.PIPE,
+        )
+
+    def write(self, t: int, frame: torch.Tensor) -> None:
+        """Encode frame ``t`` ((H, W, 3) float in 0..1). Frames must arrive in order.
+
+        Values outside 0..1 are clamped to it, as :func:`write_prores` does. The frame may be on any device, and may
+        require grad: it is detached and taken to the CPU first.
+
+        Raises:
+            ValueError: "frame <t> holds values that are not finite (NaN or infinite)", if it does. Nothing of the frame
+                is encoded, so its segment is never finished; leaving the ``with`` block drops it.
+            RuntimeError: if ``t`` is not the next frame, if the encoder fails ("encoder failed on <segment file>",
+                also when it exits before it has taken every frame; leaving the ``with`` block drops the segment), or
+                if a finished segment does not have its frames.
+
+        """
+        x = frame.detach().cpu().numpy()
+        if not np.isfinite(x).all():
+            raise ValueError(f"frame {t} holds values that are not finite (NaN or infinite)")
+        if self.enc is None:
+            self._open(t)
+        assert self.enc is not None
+        assert self.enc.stdin is not None
+        if t != self.next:
+            raise RuntimeError(f"segment writer expected frame {self.next}, got {t}")
+        last = self.next + 1 == self.b
+        try:
+            self.enc.stdin.write((np.clip(x, 0, 1) * 65535.0 + 0.5).astype(np.uint16).tobytes())
+            if last:
+                self.enc.stdin.close()
+        except BrokenPipeError:  # the encoder exited before it took every frame
+            with contextlib.suppress(BrokenPipeError):  # bytes still buffered for an encoder that is gone
+                self.enc.stdin.close()
+            self.enc.wait()
+            raise RuntimeError(f"encoder failed on {self.tmp}") from None
+        self.next += 1
+        if last:
+            if self.enc.wait():
+                raise RuntimeError(f"encoder failed on {self.tmp}")
+            got = count_frames(self.tmp)
+            if got != self.b - self.a:
+                raise RuntimeError(f"{self.tmp}: {got} frames, expected {self.b - self.a}")
+            os.replace(self.tmp, self.dir / f"{self.a:06d}-{self.b:06d}.mp4")
+            self.log(f"  segment {self.a}-{self.b} saved")
+            self.enc = None
+
+    @property
+    def busy(self) -> bool:
+        """True while a segment is open (some of its frames are still to come)."""
+        return self.enc is not None
+
+    def abort(self) -> None:
+        """Stop the open segment's encoder, if there is one, and delete its partial file; finished segments stay."""
+        if self.enc is None:
+            return
+        self.enc.kill()
+        self.enc.wait()
+        if self.enc.stdin:
+            with contextlib.suppress(BrokenPipeError):  # bytes still buffered for an encoder that is gone
+                self.enc.stdin.close()
+        self.tmp.unlink(missing_ok=True)
+        self.enc = None
+
+    def __enter__(self) -> Self:
+        """Return the writer; an unfinished segment is dropped when the ``with`` block ends."""
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """Drop the open segment, if any (after the last frame there is none)."""
+        self.abort()

@@ -1,0 +1,148 @@
+[project]
+name = "comfyui-video-denoise"
+version = "0.1.0"
+description = "Denoising and restoration tools for noisy video: a RAFT motion-compensated temporal stabilizer, evaluation metrics, review videos and ComfyUI nodes."
+readme = "README.md"
+requires-python = ">=3.12"
+# The SPDX expression of LICENSE. THIRD_PARTY_NOTICES.txt keeps the notice of the MIT-licensed InsightFace code that
+# comfyui_video_denoise.identity follows, so with another licence in LICENSE this would name both, as
+# "Apache-2.0 AND MIT" does. uv_build ships only the licence files that license-files names; tests/test_distribution.py
+# checks they ship.
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
+authors = [{ name = "Max" }]
+keywords = [
+    "comfyui",
+    "video",
+    "denoising",
+    "video denoising",
+    "restoration",
+    "temporal stabilization",
+    "optical flow",
+    "raft",
+    "pytorch",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.4",
+    "torchvision>=0.19",
+]
+
+[project.optional-dependencies]
+# Each extra is what one part of the toolkit needs on top of torch. A ComfyUI install only needs the base
+# package (the nodes use torch alone); the development environment installs everything. The floors are the first
+# releases built for NumPy 2: older OpenCV and onnxruntime wheels, which numpy>=1.26 would let a resolver put next
+# to NumPy 2, fail to import there.
+metrics = ["opencv-python-headless>=4.10.0.84"]
+identity = ["opencv-python-headless>=4.10.0.84", "onnxruntime>=1.19"]
+all = ["comfyui-video-denoise[metrics,identity]"]
+
+[project.scripts]
+comfyui-video-denoise = "comfyui_video_denoise.cli:main"
+
+[project.urls]
+Source = "https://github.com/mxlei01/comfyui-video-denoise"
+Issues = "https://github.com/mxlei01/comfyui-video-denoise/issues"
+Changelog = "https://github.com/mxlei01/comfyui-video-denoise/blob/master/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "bandit>=1.9.4",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.4",
+    "ty>=0.0.100",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv]
+# The platforms the lock covers: Linux x86_64 (CUDA) and macOS.
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin'",
+]
+
+# torch with CUDA 13.0 on Linux; PyPI everywhere else.
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu130", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cu130", marker = "sys_platform == 'linux'" }]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# Core lint rules (E, F, PL, D, C90), plus import sorting (I), pytest style (PT) and type annotations (ANN),
+# so that every function carries the type hints ty checks.
+select = ["E", "F", "PL", "D", "C90", "I", "PT", "ANN"]
+ignore = [
+    # Docstrings: the summary on the first line (D212, not D213) and Google-style sections without underlines.
+    "D202", "D203", "D213", "D406", "D407",
+    # __init__ is documented in its class docstring.
+    "D107",
+    # Image-processing constants read better inline than as named magic values.
+    "PLR2004",
+    # Too many returns, branches, arguments, statements or positional arguments.
+    "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917",
+    # Imports inside functions: torch, OpenCV and ComfyUI are imported lazily on purpose.
+    "PLC0415",
+    # Any is allowed where a value really is open, such as ComfyUI node inputs and JSON.
+    "ANN401",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.isort]
+known-first-party = ["comfyui_video_denoise"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-config --strict-markers"
+markers = ["gpu: needs a CUDA GPU (skipped without one)"]
+# A warning fails the run, so that an unclosed pipe or a fork in a multi-threaded process fails a test.
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+source_pkgs = ["comfyui_video_denoise"]
+# The metrics measure in worker processes; these settings count their lines too.
+concurrency = ["multiprocessing", "thread"]
+parallel = true
+sigterm = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.bandit]
+# B101: asserts are only used in tests and for type narrowing. B404/B603/B607: the package runs ffmpeg, ffprobe and
+# the ComfyUI checkout's Python by name with argument lists, never through a shell (B602 still applies).
+skips = ["B101", "B404", "B603", "B607"]
+exclude_dirs = [".venv", "tests"]

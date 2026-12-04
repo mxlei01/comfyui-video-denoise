@@ -1,0 +1,714 @@
+# Release: publishing a GitHub release runs this. It checks the release, builds the source distribution and the wheel
+# once, checks them, tests the installed wheel on each Python the package supports, uploads the two files to PyPI
+# through trusted publishing (no token), attaches the same files to the release, and confirms by sha256 that the
+# release and PyPI hold exactly the files it built. Run it by hand on any branch (Actions, Release, Run workflow) for a
+# dry run: the same build, checks and tests, without the release check or any upload.
+#
+# PyPI trusts this file in this repository, run in the `pypi` environment, which only v* tags may use. Only the upload
+# job asks for an OIDC token (id-token: write), and it runs no build or test code.
+#
+# One-time setup, which nothing in this file can check. On GitHub, an environment named pypi whose only deployment
+# rule is the tag pattern v*, created before the publisher is added on PyPI and before the first release, since GitHub
+# creates a missing environment by itself, without any rule, for the first run that uses it. On PyPI, a trusted
+# publisher for comfyui-video-denoise (a pending one until the first upload creates the project) that names this
+# repository and its owner, the workflow release.yaml and the environment pypi. In the repository's settings, immutable
+# releases off.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+# Nothing workflow-wide: each job asks for what it needs.
+permissions: {}
+
+# Publishing the same release again waits for the first run instead of racing it, and nothing cancels a run halfway
+# through an upload.
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Check the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read  # to check out the tagged commit and master
+    steps:
+      # Actions are pinned by commit: a tag can be moved to other code. Dependabot proposes updates.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # The whole history and master, for the master check below.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the release, its tag and its commit
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          IMMUTABLE: ${{ github.event.release.immutable }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          python3 -I - <<'PY'
+          import os, re, subprocess, sys, tomllib
+          tag, sha = os.environ["TAG"], os.environ["GITHUB_SHA"]
+
+          # A re-run sees the release as it was first published, and editing a release starts no run, so each refusal
+          # says what to do instead. The visibility, immutability, tag, pre-release box and ref come from that first
+          # publication; pyproject.toml and CHANGELOG.md are read at the tagged commit, and master as it is now.
+          def refuse(problem, remedy):
+              sys.exit(f"{problem}\n{remedy}")
+
+          # PyPI's trusted publisher does not check visibility: a release published while this repository is private
+          # would publish for real.
+          if os.environ["VISIBILITY"] != "public":
+              refuse(f"This repository is {os.environ['VISIBILITY']}, and releases publish to PyPI only from the "
+                     "public one.",
+                     "Re-running repeats this. Delete this release and its tag, and publish again once the repository "
+                     "is public. For a dry run, use Actions, Release, Run workflow.")
+          if os.environ["IMMUTABLE"] == "true":
+              refuse(f"{tag} is an immutable release: it takes no files once published, and its tag name cannot be "
+                     "used again. Nothing was built or uploaded.",
+                     "Turn immutable releases off in the repository's settings, then release the next version.")
+          number = "(?:0|[1-9][0-9]*)"
+          # The version is written in pyproject.toml, not taken from the tag. The files carry it as PEP 440 spells it,
+          # so a version spelled another way has no tag that could name it.
+          with open("pyproject.toml", "rb") as stream:
+              version = tomllib.load(stream)["project"]["version"]
+          if not re.fullmatch(rf"{number}\.{number}\.{number}(?:(?:a|b|rc){number})?", version):
+              refuse(f"pyproject.toml gives the version {version!r} at {sha}, which is not <major>.<minor>.<patch>, "
+                     "optionally followed by a<n>, b<n> or rc<n>, so no release tag can name it.",
+                     "Re-running repeats this. Delete this release and its tag. In a pull request, set a version of "
+                     "that form (uv version X.Y.Z --no-sync updates pyproject.toml and uv.lock), and publish again "
+                     "once it is merged.")
+          # The tag must name that version, so it is v and a version spelled the same way.
+          match = re.fullmatch(rf"v{number}\.{number}\.{number}((?:a|b|rc){number})?", tag)
+          if not match:
+              refuse(f"The tag {tag!r} is not v<major>.<minor>.<patch>, optionally followed by a<n>, b<n> or rc<n>, "
+                     "as PEP 440 spells a version.",
+                     f"Re-running repeats this. Delete this release and its tag, then publish a new release with the "
+                     f"tag v{version}, the version pyproject.toml gives at {sha}. For another version, first set it "
+                     f"in a pull request (uv version X.Y.Z --no-sync updates pyproject.toml and uv.lock) and publish "
+                     f"once it is merged.")
+          prerelease = match.group(1) is not None
+          if prerelease != (os.environ["PRERELEASE"] == "true"):
+              refuse(f"The pre-release box does not match {tag}: PyPI goes by the version, so tick it exactly for an "
+                     "a, b or rc tag.",
+                     f"Re-running repeats this, and editing the release starts no run. Delete this release, keep the "
+                     f"tag, and publish a new release on {tag} with the box {'ticked' if prerelease else 'clear'}.")
+          # GitHub sometimes starts a release run without its tag ref (actions/runner#2788). The pypi environment's
+          # tag rule reads that ref, and a re-run keeps it.
+          if os.environ["GITHUB_REF"] != f"refs/tags/{tag}":
+              refuse(f"GitHub started this run with ref {os.environ['GITHUB_REF']!r} instead of refs/tags/{tag}.",
+                     "Re-running keeps that ref. Delete this release, keep the tag, and publish the release again.")
+          if tag != f"v{version}":
+              refuse(f"The tag {tag} does not name the version that pyproject.toml gives at {sha}: {version!r}.",
+                     f"Re-running repeats this. Delete this release and its tag. Then either publish a release with "
+                     f"the tag v{version}, or first set the version to {tag[1:]} in a pull request (uv version "
+                     f"{tag[1:]} --no-sync updates pyproject.toml and uv.lock) and publish again once it is merged.")
+          # The changelog names the version before it goes out, so that no release leaves its changes under Unreleased.
+          heading = re.compile(rf"## {re.escape(version)}(?: .*)?")
+          with open("CHANGELOG.md", encoding="utf-8") as stream:
+              if not any(heading.fullmatch(line.rstrip("\r\n")) for line in stream):
+                  refuse(f"CHANGELOG.md at {sha} has no section for {version}: no line reads '## {version}', alone or "
+                         "followed by a space and more, such as the date.",
+                         f"Re-running repeats this. Delete this release and its tag. In a pull request, rename "
+                         f"'## Unreleased' to '## {version}' and the date, and start a new, empty Unreleased section "
+                         f"above it; publish again once it is merged.")
+          # Pull requests go into master as merge commits, which CI tests when they are pushed. A commit merged in from
+          # a branch was tested at most as part of a pull request, and a commit elsewhere perhaps never, so the commit
+          # must be one of master's own: in its first-parent history.
+          head = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout
+          master = subprocess.run(["git", "rev-list", "--first-parent", "origin/master"], stdout=subprocess.PIPE,
+                                  text=True, check=True).stdout
+          if head.strip() not in master.split():
+              refuse(f"{tag} points at {sha}, which is not a commit of master itself, in its first-parent history, "
+                     "but one merged in from a branch or one elsewhere.",
+                     "Delete this release and its tag, then publish again with master as the target.")
+          print(f"{tag} is a {'pre-' if prerelease else ''}release of {version}, at {sha} on master, and CHANGELOG.md "
+                "has its section")
+          PY
+
+      # A dry run checks no release, but says whether a release of this commit would pass the version checks.
+      - name: Say what a release of this commit needs
+        if: github.event_name != 'release'
+        run: |
+          python3 -I - <<'PY'
+          import re, tomllib
+          with open("pyproject.toml", "rb") as stream:
+              version = tomllib.load(stream)["project"]["version"]
+          print("::notice::A dry run: no release check, and nothing is uploaded or attached.")
+          number = "(?:0|[1-9][0-9]*)"
+          if not re.fullmatch(rf"{number}\.{number}\.{number}(?:(?:a|b|rc){number})?", version):
+              print(f"::warning::pyproject.toml's version, {version!r}, is not <major>.<minor>.<patch>, optionally "
+                    "followed by a<n>, b<n> or rc<n>, so no release tag can name it.")
+          else:
+              heading = re.compile(rf"## {re.escape(version)}(?: .*)?")
+              with open("CHANGELOG.md", encoding="utf-8") as stream:
+                  section = any(heading.fullmatch(line.rstrip("\r\n")) for line in stream)
+              if section:
+                  print(f"::notice::A release of this commit takes the tag v{version}, and CHANGELOG.md has its "
+                        "section.")
+              else:
+                  print(f"::warning::A release of this commit takes the tag v{version}, and the release check would "
+                        f"refuse it: CHANGELOG.md has no section '## {version}' yet.")
+          PY
+
+  build:
+    name: Build
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read  # to check out the commit
+    env:
+      UV_LOCKED: "1"
+    outputs:
+      version: ${{ steps.files.outputs.version }}
+      files: ${{ steps.files.outputs.files }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.6"
+          # The sha256 of uv 0.13.6's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's release lists it.
+          checksum: "f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645"
+          # A release run starts from nothing that an earlier run left behind.
+          enable-cache: false
+
+      # The source distribution, then the wheel from it, with the uv_build backend bundled in the uv above and
+      # without [tool.uv.sources], as any other build frontend would build them.
+      - name: Build the source distribution and the wheel
+        run: uv build --no-sources --out-dir dist
+
+      # Every later job uses exactly these files: each compares what it downloaded with this record before it uses
+      # them, since code in a later job, such as twine's or the tests', could replace an artifact. The record is made
+      # before any code but uv's has run, with Python's standard library only. uv also writes a .gitignore into dist,
+      # which is not a distribution.
+      - name: Record the files
+        id: files
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, tomllib
+          with open("pyproject.toml", "rb") as stream:
+              version = tomllib.load(stream)["project"]["version"]
+          dist = pathlib.Path("dist")
+          files = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                   for path in sorted([*dist.glob("*.tar.gz"), *dist.glob("*.whl")])}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={version}", file=output)
+              print(f"files={json.dumps(files)}", file=output)
+          rows = "\n".join(f"| {name} | `{digest}` |" for name, digest in files.items())
+          summary = f"Built from pyproject.toml's version {version}:\n\n| File | sha256 |\n| --- | --- |\n{rows}\n"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+              print(summary, file=output)
+          print(summary)
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: |
+            dist/*.tar.gz
+            dist/*.whl
+          if-no-files-found: error
+
+  check:
+    name: Check the files
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read  # to read the hashed list twine installs from
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: .github/requirements
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Compare the files with the recorded ones
+        env:
+          RECORDED: ${{ needs.build.outputs.files }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, sys
+          recorded = json.loads(os.environ["RECORDED"] or "{}")
+          downloaded = {path.relative_to("dist").as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in sorted(pathlib.Path("dist").rglob("*")) if path.is_file()}
+          if not recorded or downloaded != recorded:
+              sys.exit("The downloaded files differ from the ones the build job recorded, so this job stops before "
+                       f"using them.\nrecorded: {recorded}\ndownloaded: {downloaded}")
+          print(f"the {len(downloaded)} files the build job recorded:", *downloaded, sep="\n")
+          PY
+
+      # A pure-Python wheel and a source distribution of the version, each with the licence files its metadata
+      # names. twine checks the rest of the metadata below; neither it nor PyPI refuses a release without a licence.
+      - name: Check the version, the wheel's tags and the licence files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ github.event.release.tag_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python3 -I - <<'PY'
+          import os, pathlib, re, sys, tarfile, zipfile
+          from email.parser import HeaderParser
+          version = os.environ["VERSION"]
+          release = f"comfyui_video_denoise-{version}"
+          sdist, wheel = pathlib.Path("dist", f"{release}.tar.gz"), pathlib.Path("dist", f"{release}-py3-none-any.whl")
+          names = sorted(path.name for path in pathlib.Path("dist").iterdir())
+          if names != sorted([sdist.name, wheel.name]):
+              sys.exit(f"dist holds {names}, not a source distribution and a pure-Python wheel of pyproject.toml's "
+                       f"version {version}: {sdist.name} and {wheel.name}.")
+          problems = []
+          # A release names its tag in the event, which stays right when GitHub leaves the run's ref empty; a hand run
+          # on a tag takes it from the ref, and one on a branch has no tag to match.
+          if os.environ["EVENT_NAME"] == "release":
+              tag = os.environ["TAG"]
+          elif os.environ["REF_TYPE"] == "tag":
+              tag = os.environ["REF_NAME"]
+          else:
+              tag = f"v{version}"
+          if tag != f"v{version}":
+              problems.append(f"the files are version {version}, and the tag is {tag}")
+
+          with zipfile.ZipFile(wheel) as archive:
+              info = f"{release}.dist-info"
+              files = [name for name in archive.namelist() if not name.endswith("/")]
+              tags = HeaderParser().parsestr(archive.read(f"{info}/WHEEL").decode())
+              wheel_metadata = HeaderParser().parsestr(archive.read(f"{info}/METADATA").decode())
+              wheel_licences = {name.removeprefix(f"{info}/licenses/"): archive.read(name)
+                                for name in files if name.startswith(f"{info}/licenses/")}
+          if tags.get_all("Tag") != ["py3-none-any"] or tags["Root-Is-Purelib"] != "true":
+              problems.append(f"the wheel is not pure Python: tags {tags.get_all('Tag')}, "
+                              f"Root-Is-Purelib {tags['Root-Is-Purelib']}")
+          compiled = [name for name in files if name.endswith((".so", ".pyd", ".dylib", ".dll"))]
+          if compiled:
+              problems.append(f"the wheel holds compiled files: {compiled}")
+          with tarfile.open(sdist) as archive:
+              members = {member.name: member for member in archive.getmembers() if member.isfile()}
+
+              def read(name):
+                  member = members.get(f"{release}/{name}")
+                  stream = archive.extractfile(member) if member else None
+                  return stream.read() if stream else None
+
+              sdist_metadata = HeaderParser().parsestr((read("PKG-INFO") or b"").decode())
+              sdist_licences = {name: read(name) for name in sdist_metadata.get_all("License-File", [])}
+
+          expressions = set()
+          for label, metadata, licences in (("PKG-INFO", sdist_metadata, sdist_licences),
+                                            ("METADATA", wheel_metadata, wheel_licences)):
+              if (metadata["Name"], metadata["Version"]) != ("comfyui-video-denoise", version):
+                  problems.append(f"{label} names {metadata['Name']} {metadata['Version']}")
+              if tuple(map(int, (metadata["Metadata-Version"] or "0").split("."))) < (2, 4):
+                  problems.append(f"{label} is Metadata-Version {metadata['Metadata-Version']}, before 2.4, which "
+                                  "has no License-Expression")
+              expression = metadata["License-Expression"] or ""
+              expressions.add(expression)
+              if not expression or "placeholder" in expression.lower():
+                  problems.append(f"{label} has the License-Expression {expression!r}")
+              declared = set(metadata.get_all("License-File", []))
+              if not {"LICENSE", "THIRD_PARTY_NOTICES.txt"} <= declared:
+                  problems.append(f"{label} names the licence files {sorted(declared)}, not LICENSE and "
+                                  "THIRD_PARTY_NOTICES.txt")
+              missing = sorted(name for name in declared if licences.get(name) is None)
+              if missing or set(licences) != declared:
+                  problems.append(f"the archive of {label} holds the licence files {sorted(licences)}, and "
+                                  f"{label} names {sorted(declared)}")
+          if len(expressions) != 1:
+              problems.append(f"the two archives give different licences: {sorted(expressions)}")
+          if wheel_licences != sdist_licences:
+              problems.append("the wheel's licence files differ from the source distribution's")
+          # A licence template left as it was, with its blanks, would ship as the licence for good.
+          blanks = re.compile(rb"(?i)placeholder|<year>|<copyright holders?>|\[year\]|\[fullname\]")
+          if blanks.search(wheel_licences.get("LICENSE") or b""):
+              problems.append("LICENSE still holds a template's blank, such as <year> or [fullname]")
+
+          if problems:
+              sys.exit("The files cannot be released:\n- " + "\n- ".join(problems))
+          print(f"{sdist.name} and {wheel.name}: version {version}, a py3-none-any wheel, License-Expression "
+                f"{expressions.pop()}, and the licence files {sorted(wheel_licences)} in both")
+          PY
+
+      # twine and what it needs install from a list pinned with hashes (.github/requirements/twine.txt, whose header
+      # gives the command that writes it), into a venv that keeps them off the runner's Python.
+      - name: Check the metadata with twine
+        run: |
+          python3 -m venv "$RUNNER_TEMP/twine"
+          "$RUNNER_TEMP/twine/bin/pip" install --quiet --disable-pip-version-check --require-hashes \
+            --only-binary :all: -r .github/requirements/twine.txt
+          "$RUNNER_TEMP/twine/bin/twine" check --strict dist/*
+
+  test:
+    name: Test the wheel (Python ${{ matrix.python }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read  # to check out the tests
+    strategy:
+      # Each version's result on its own, not cancelled by another's failure.
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    env:
+      UV_LOCKED: "1"
+      # Every uv sync takes this Python instead of the one .python-version names.
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The video tests run ffmpeg and ffprobe; the review tests caption in DejaVu Sans Bold.
+      - name: Install ffmpeg and the caption font
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg fonts-dejavu-core
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.6"
+          # The sha256 of uv 0.13.6's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's release lists it.
+          checksum: "f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645"
+          enable-cache: false
+
+      # Every dependency of every extra, and the test tools, at the versions uv.lock pins, as CI tests them: torch and
+      # torchvision are the CUDA 13.0 builds on Linux, which run on the CPU here. The project itself is left out: the
+      # built wheel takes its place.
+      - name: Install the locked dependencies without the project
+        run: uv sync --all-extras --no-install-project
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Compare the files with the recorded ones
+        env:
+          RECORDED: ${{ needs.build.outputs.files }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, sys
+          recorded = json.loads(os.environ["RECORDED"] or "{}")
+          downloaded = {path.relative_to("dist").as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in sorted(pathlib.Path("dist").rglob("*")) if path.is_file()}
+          if not recorded or downloaded != recorded:
+              sys.exit("The downloaded files differ from the ones the build job recorded, so this job stops before "
+                       f"using them.\nrecorded: {recorded}\ndownloaded: {downloaded}")
+          print(f"the {len(downloaded)} files the build job recorded:", *downloaded, sep="\n")
+          PY
+
+      # The wheel with every extra goes in without the network and without uv's settings from pyproject.toml, and
+      # nothing but the wheel may be added or changed: the locked versions above must already meet every requirement
+      # in its metadata, extras included, so the tests run on exactly those.
+      - name: Install the wheel with every extra
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python="$GITHUB_WORKSPACE/.venv/bin/python"
+          wheels=(dist/*.whl)
+          uv pip freeze --python "$python" > "$RUNNER_TEMP/before.txt"
+          uv pip install --offline --no-config --python "$python" \
+            "comfyui-video-denoise[all] @ file://$PWD/${wheels[0]}"
+          uv pip freeze --python "$python" > "$RUNNER_TEMP/after.txt"
+          uv pip check --python "$python"
+          cd "$RUNNER_TEMP"
+          "$python" -I - <<'PY'
+          import importlib.metadata, os, pathlib, sys, sysconfig
+          import comfyui_video_denoise
+          before = set(pathlib.Path("before.txt").read_text().splitlines())
+          after = set(pathlib.Path("after.txt").read_text().splitlines())
+          added, removed = sorted(after - before), sorted(before - after)
+          if removed or len(added) != 1 or not added[0].startswith("comfyui-video-denoise @ file://"):
+              sys.exit(f"Installing the wheel changed more than the wheel: added {added}, removed {removed}.")
+          where = pathlib.Path(comfyui_video_denoise.__file__)
+          if not where.is_relative_to(sysconfig.get_paths()["purelib"]):
+              sys.exit(f"comfyui_video_denoise comes from {where}, not from the installed wheel.")
+          installed = importlib.metadata.version("comfyui-video-denoise")
+          if installed != os.environ["VERSION"]:
+              sys.exit(f"The installed comfyui-video-denoise is {installed}, not {os.environ['VERSION']}.")
+          print(f"Python {sys.version.split()[0]}: comfyui-video-denoise {installed} from {where}")
+          PY
+
+      # The face-identity test runs InsightFace's SCRFD detector and ArcFace recognizer on the CPU, using the v0.7
+      # release models pinned by sha256.
+      - name: Fetch the InsightFace buffalo_l models
+        run: |
+          models="$RUNNER_TEMP/models"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/buffalo_l.zip" \
+            https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip
+          echo "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f  $RUNNER_TEMP/buffalo_l.zip" \
+            | sha256sum --check --strict
+          mkdir -p "$models/insightface/buffalo_l"
+          unzip -q -o -j "$RUNNER_TEMP/buffalo_l.zip" det_10g.onnx w600k_r50.onnx -d "$models/insightface/buffalo_l"
+          echo "COMFYUI_VIDEO_DENOISE_MODELS=$models" >> "$GITHUB_ENV"
+
+      # The tests and their pytest settings, in a folder without src/, so that comfyui_video_denoise can only be the
+      # installed wheel. The release test builds from a source tree, so it is left out here; CI runs it.
+      - name: Tests against the wheel (pytest, without the GPU tests)
+        run: |
+          python="$GITHUB_WORKSPACE/.venv/bin/python"
+          mkdir "$RUNNER_TEMP/wheel-tests"
+          cp -R tests pyproject.toml "$RUNNER_TEMP/wheel-tests/"
+          cd "$RUNNER_TEMP/wheel-tests"
+          "$python" -I -m pytest -m "not gpu" --deselect tests/test_distribution.py::test_install_release_from_sdist
+
+  publish:
+    name: Publish to PyPI
+    needs: [build, check, test]
+    # Only a published release publishes; a hand run, even on a tag, stops after the tests. PyPI goes before the
+    # release's files because it is the strict side: it can refuse a file, and a file it takes stays for good, while
+    # the release can still be edited.
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Trusted publishing: PyPI accepts this job's OIDC token because its publisher names this repository,
+    # release.yaml and this environment.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/comfyui-video-denoise
+    permissions:
+      contents: read  # to read the release again before uploading
+      id-token: write  # the OIDC token trusted publishing trades for a short-lived PyPI token
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Compare the files with the recorded ones
+        env:
+          RECORDED: ${{ needs.build.outputs.files }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, sys
+          recorded = json.loads(os.environ["RECORDED"] or "{}")
+          downloaded = {path.relative_to("dist").as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in sorted(pathlib.Path("dist").rglob("*")) if path.is_file()}
+          if not recorded or downloaded != recorded:
+              sys.exit("The downloaded files differ from the ones the build job recorded, so this job stops before "
+                       f"using them.\nrecorded: {recorded}\ndownloaded: {downloaded}")
+          print(f"the {len(downloaded)} files the build job recorded:", *downloaded, sep="\n")
+          PY
+
+      # This may be a re-run days later. Upload only while the release is published and its tag still names the
+      # commit this run built. The check is in this job, not one before it, because Re-run failed jobs would skip a
+      # job that passed. It runs no third-party code next to the OIDC token: only gh and Python's standard library.
+      - name: Check the release is still there
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, subprocess, sys
+          tag, repo, built = os.environ["TAG"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+
+          def api(path):
+              # gh prints its own error; only the body is captured.
+              result = subprocess.run(["gh", "api", path], stdout=subprocess.PIPE, text=True)
+              return json.loads(result.stdout) if result.returncode == 0 else None
+
+          # By tag rather than by id: a release deleted and published again on the same commit can still take this
+          # run's files.
+          release = api(f"repos/{repo}/releases/tags/{tag}")
+          if release is None:
+              sys.exit(f"No published release with the tag {tag} could be read (gh's error is above), so this job "
+                       "goes no further. If the release is still published, re-run this job.")
+          if release.get("immutable"):
+              sys.exit(f"The release {tag} is immutable and can take no files: turn immutable releases off and "
+                       "release the next version.")
+          commit = api(f"repos/{repo}/commits/refs/tags/{tag}")
+          if commit is None:
+              sys.exit(f"The tag {tag} could not be read (gh's error is above), so this job goes no further. If the "
+                       "tag still exists, re-run this job.")
+          if commit["sha"] != built:
+              sys.exit(f"The tag {tag} now points at {commit['sha']}, not at {built}, which this run built, so this "
+                       "job goes no further.")
+          print(f"{tag} is still a published release of {built}")
+          PY
+
+      # Uploads the two files and, with each, a PEP 740 attestation signed with this job's identity (on by default).
+      # A re-run sends the same files again: PyPI accepts a file it already holds with the same bytes and refuses one
+      # that differs. The next job compares every file on PyPI with the build by sha256.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+
+  attach:
+    name: Attach to the release and compare
+    needs: [build, publish]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    # Up to 30 minutes of it may be spent waiting for PyPI's JSON API to list the files.
+    timeout-minutes: 45
+    permissions:
+      contents: write  # to attach files to the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      # The same two checks as in Publish to PyPI, for a re-run of this job.
+      - name: Compare the files with the recorded ones
+        env:
+          RECORDED: ${{ needs.build.outputs.files }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, sys
+          recorded = json.loads(os.environ["RECORDED"] or "{}")
+          downloaded = {path.relative_to("dist").as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in sorted(pathlib.Path("dist").rglob("*")) if path.is_file()}
+          if not recorded or downloaded != recorded:
+              sys.exit("The downloaded files differ from the ones the build job recorded, so this job stops before "
+                       f"using them.\nrecorded: {recorded}\ndownloaded: {downloaded}")
+          print(f"the {len(downloaded)} files the build job recorded:", *downloaded, sep="\n")
+          PY
+
+      - name: Check the release is still there
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, subprocess, sys
+          tag, repo, built = os.environ["TAG"], os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+
+          def api(path):
+              # gh prints its own error; only the body is captured.
+              result = subprocess.run(["gh", "api", path], stdout=subprocess.PIPE, text=True)
+              return json.loads(result.stdout) if result.returncode == 0 else None
+
+          # By tag rather than by id: a release deleted and published again on the same commit can still take this
+          # run's files.
+          release = api(f"repos/{repo}/releases/tags/{tag}")
+          if release is None:
+              sys.exit(f"No published release with the tag {tag} could be read (gh's error is above), so this job "
+                       "goes no further. If the release is still published, re-run this job.")
+          if release.get("immutable"):
+              sys.exit(f"The release {tag} is immutable and can take no files: turn immutable releases off and "
+                       "release the next version.")
+          commit = api(f"repos/{repo}/commits/refs/tags/{tag}")
+          if commit is None:
+              sys.exit(f"The tag {tag} could not be read (gh's error is above), so this job goes no further. If the "
+                       "tag still exists, re-run this job.")
+          if commit["sha"] != built:
+              sys.exit(f"The tag {tag} now points at {commit['sha']}, not at {built}, which this run built, so this "
+                       "job goes no further.")
+          print(f"{tag} is still a published release of {built}")
+          PY
+
+      - name: Attach the files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          tag, repo = os.environ["TAG"], os.environ["GITHUB_REPOSITORY"]
+
+          def api(path):
+              return json.loads(subprocess.run(["gh", "api", path], stdout=subprocess.PIPE, text=True,
+                                               check=True).stdout)
+
+          # The release's asset list, unlike the release itself, also shows an upload that never finished. One page
+          # holds 100 assets.
+          release = api(f"repos/{repo}/releases/tags/{tag}")
+          assets = {asset["name"]: asset for asset in api(f"repos/{repo}/releases/{release['id']}/assets?per_page=100")}
+          # A re-run uploads only what is missing and never replaces a file.
+          for path in sorted(pathlib.Path("dist").iterdir()):
+              asset = assets.get(path.name)
+              if asset and asset["state"] == "uploaded":
+                  if asset["digest"] != "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest():
+                      sys.exit(f"The release already holds a different {path.name}. If it was attached by hand, "
+                               "delete it from the release and use Re-run failed jobs.")
+                  print(f"already attached: {path.name}")
+                  continue
+              if asset:
+                  # An interrupted upload leaves an asset that never received its file. It holds nothing, but it
+                  # takes the name, so it goes.
+                  subprocess.run(["gh", "api", "--method", "DELETE", f"repos/{repo}/releases/assets/{asset['id']}"],
+                                 check=True)
+              subprocess.run(["gh", "release", "upload", tag, str(path), "--repo", repo], check=True)
+          PY
+
+      - name: Compare the release and PyPI with the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, http.client, json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request
+          tag, repo = os.environ["TAG"], os.environ["GITHUB_REPOSITORY"]
+          built = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                   for path in sorted(pathlib.Path("dist").iterdir())}
+
+          def api(path):
+              return json.loads(subprocess.run(["gh", "api", path], stdout=subprocess.PIPE, text=True,
+                                               check=True).stdout)
+
+          # The release's files, downloaded from the published release itself. GitHub's own "Source code" archives
+          # are made from the tag on demand and are not assets.
+          release = api(f"repos/{repo}/releases/tags/{tag}")
+          released = {}
+          for asset in api(f"repos/{repo}/releases/{release['id']}/assets?per_page=100"):
+              if asset["state"] != "uploaded":
+                  released[asset["name"]] = asset["state"]
+                  continue
+              body = subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
+                                     f"repos/{repo}/releases/assets/{asset['id']}"],
+                                    stdout=subprocess.PIPE, check=True).stdout
+              released[asset["name"]] = hashlib.sha256(body).hexdigest()
+          if released != built:
+              sys.exit(f"The release's files differ from the build.\nrelease: {released}\nbuild: {built}")
+
+          # PyPI's JSON API is cached and can lag an upload by minutes, so a missing file, or PyPI not answering,
+          # means wait. A different file is final: PyPI never replaces one.
+          url = f"https://pypi.org/pypi/comfyui-video-denoise/{tag.removeprefix('v')}/json"
+          deadline = time.monotonic() + 30 * 60
+          last = "none"
+          while True:
+              try:
+                  with urllib.request.urlopen(url, timeout=60) as response:
+                      on_pypi = {file["filename"]: file["digests"]["sha256"] for file in json.load(response)["urls"]}
+                  last = "a listing"
+              except urllib.error.HTTPError as error:
+                  with error:
+                      if error.code not in (404, 429) and error.code < 500:
+                          raise
+                      last = f"HTTP {error.code}"
+                  on_pypi = {}
+              # A dropped connection, a timeout, a TLS error or a cut-off body says nothing about the files either.
+              except (OSError, http.client.HTTPException, json.JSONDecodeError) as error:
+                  last = repr(error)
+                  print(f"PyPI did not answer: {last}; trying again")
+                  on_pypi = {}
+              different = sorted(name for name in on_pypi if on_pypi[name] != built.get(name))
+              if different:
+                  sys.exit(f"PyPI holds files that differ from the build: {different}")
+              if on_pypi == built:
+                  break
+              if time.monotonic() > deadline:
+                  sys.exit(f"PyPI still lacks {sorted(set(built) - set(on_pypi))} after 30 minutes "
+                           f"(last answer: {last}).")
+              time.sleep(30)
+
+          rows = "\n".join(f"| {name} | `{digest}` |" for name, digest in sorted(built.items()))
+          summary = ("The release and PyPI hold exactly the files this run built:\n\n"
+                     f"| File | sha256 |\n| --- | --- |\n{rows}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+              print(summary, file=output)
+          print(summary)
+          PY

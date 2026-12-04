@@ -1,0 +1,2 @@
+# twine, which the release workflow runs on the built files; `make release-requirements` writes twine.txt from this.
+twine==7.0.0

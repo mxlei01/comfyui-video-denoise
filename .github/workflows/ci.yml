@@ -1,0 +1,173 @@
+# CI: every check that runs without a GPU, on GitHub's runners, for every pull request and master push. On pull
+# requests it also checks that every commit names its issue. A third job runs the tests on the other Python versions
+# the package supports; master's branch protection does not require it.
+#
+# The steps are the Makefile targets, so CI checks what `make check` checks locally: ruff, the format, ty, bandit
+# and the tests. The tests marked gpu need CUDA, NVENC and the RAFT weights, which GitHub's runners lack, so
+# `make pytest` leaves them out; `make pytest-gpu` runs them on a machine with CUDA. The face-identity test runs
+# here too, on InsightFace's buffalo_l models fetched from their release.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  # Weekly, so a change in the runner image (Ubuntu's ffmpeg, the font) shows up without a push.
+  schedule:
+    - cron: "23 5 * * 1"
+  # Any branch, on demand.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A push to a pull request supersedes the run before it. Every other event gets a group of its own, so each master
+# commit keeps its own result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # Ubuntu 24.04 (ffmpeg 6.1).
+    runs-on: ubuntu-24.04
+    # The default limit is six hours, which a hung test would otherwise hold the runner for.
+    timeout-minutes: 30
+    env:
+      # Every uv sync and uv run refuses an out-of-date uv.lock instead of updating it, so CI checks the versions
+      # the lock pins.
+      UV_LOCKED: "1"
+    steps:
+      # Actions are pinned by commit: a tag can be moved to other code. Dependabot proposes updates.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The video tests run ffmpeg and ffprobe; the review tests caption in DejaVu Sans Bold.
+      - name: Install ffmpeg and the caption font
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg fonts-dejavu-core
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.6"
+          # The sha256 of uv 0.13.6's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's release lists it.
+          checksum: "f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645"
+          # Most of the environment is the CUDA build of torch (about 3.5 GB), which downloads about as fast as a
+          # cache would restore it, and a cache is one more thing a run passes to later runs.
+          enable-cache: false
+
+      # Python from .python-version (3.13) and every extra at the versions uv.lock pins. torch is the CUDA build on
+      # Linux; without a GPU it runs on the CPU.
+      - name: Install the environment
+        run: make dev
+
+      # The face-identity test runs InsightFace's SCRFD detector and ArcFace recognizer on the CPU, using the v0.7
+      # release models pinned by sha256.
+      - name: Fetch the InsightFace buffalo_l models
+        run: |
+          models="$RUNNER_TEMP/models"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/buffalo_l.zip" \
+            https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip
+          echo "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f  $RUNNER_TEMP/buffalo_l.zip" \
+            | sha256sum --check --strict
+          mkdir -p "$models/insightface/buffalo_l"
+          unzip -q -o -j "$RUNNER_TEMP/buffalo_l.zip" det_10g.onnx w600k_r50.onnx -d "$models/insightface/buffalo_l"
+          echo "COMFYUI_VIDEO_DENOISE_MODELS=$models" >> "$GITHUB_ENV"
+
+      - name: Lint (ruff)
+        run: make lint
+
+      - name: Format check (ruff)
+        run: make format-check
+
+      - name: Type check (ty)
+        run: make ty
+
+      - name: Security check (bandit)
+        run: make bandit
+
+      - name: Tests (pytest, without the GPU tests)
+        run: make pytest
+
+  # The tests on Python 3.12 and 3.14, which the package supports besides 3.13, the version of the check job (from
+  # .python-version). A separate job, so that the check job keeps its name: master's branch protection requires
+  # "check", and a matrix there would report "check (3.12)" and so on instead. This job is not required.
+  python-versions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      # Each version's result on its own, not cancelled by the other's failure.
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    env:
+      UV_LOCKED: "1"
+      # Every uv sync and uv run (the make targets) takes this Python instead of the one .python-version names.
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install ffmpeg and the caption font
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg fonts-dejavu-core
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.6"
+          # The sha256 of uv 0.13.6's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's release lists it.
+          checksum: "f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645"
+          enable-cache: false
+
+      # Every extra at the versions uv.lock pins, on this job's Python.
+      - name: Install the environment
+        run: make dev
+
+      - name: Fetch the InsightFace buffalo_l models
+        run: |
+          models="$RUNNER_TEMP/models"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/buffalo_l.zip" \
+            https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip
+          echo "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f  $RUNNER_TEMP/buffalo_l.zip" \
+            | sha256sum --check --strict
+          mkdir -p "$models/insightface/buffalo_l"
+          unzip -q -o -j "$RUNNER_TEMP/buffalo_l.zip" det_10g.onnx w600k_r50.onnx -d "$models/insightface/buffalo_l"
+          echo "COMFYUI_VIDEO_DENOISE_MODELS=$models" >> "$GITHUB_ENV"
+
+      - name: Tests (pytest, without the GPU tests)
+        run: make pytest
+
+  # Every commit of a pull request names its issue, "Issue #N: <summary>". Merge commits are left out by their parent
+  # count. Dependabot's pull requests are exempt (its commits name no issue); GitHub counts a job skipped by its
+  # condition as passing. master's branch protection requires this check.
+  commit-convention:
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Commits follow "Issue #N: <summary>"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # A failing git log fails the step here (bash -e), rather than leaving nothing to check.
+          commits="$(git log --no-merges --format='%h %s' "$BASE..$HEAD")"
+          bad=0
+          n=0
+          while read -r sha subject; do
+            [ -n "$sha" ] || continue
+            n=$((n + 1))
+            if ! printf '%s\n' "$subject" | grep -qE '^Issue #[0-9]+: '; then
+              echo "::error::commit $sha does not follow 'Issue #N: <summary>': $subject"
+              bad=1
+            fi
+          done <<< "$commits"
+          echo "checked $n commits"
+          exit "$bad"

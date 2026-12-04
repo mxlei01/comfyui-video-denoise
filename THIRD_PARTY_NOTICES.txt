@@ -1,0 +1,43 @@
+Third-party notices
+
+comfyui-video-denoise's own code is under the licence in LICENSE. Two parts of src/comfyui_video_denoise/identity.py
+follow code from InsightFace's release v0.7 (https://github.com/deepinsight/insightface/tree/v0.7), which InsightFace
+published under the MIT License, whose notice is kept in full at the end of this file:
+
+ 1. ARCFACE_DST, the five-point face template that a face is aligned to before ArcFace embeds it, is the arcface_dst
+    table of InsightFace's python-package/insightface/utils/face_align.py.
+ 2. scrfd() decodes the outputs of the SCRFD face detector as InsightFace's
+    python-package/insightface/model_zoo/scrfd.py does: the scaling of the input, the anchor centres at strides 8, 16
+    and 32, the boxes and landmarks as distances from them, the score threshold of 0.5 and the non-maximum suppression
+    at an overlap of 0.4.
+
+The notice covers InsightFace's code. The InsightFace models that comfyui_video_denoise.identity runs (the buffalo_l
+files det_10g.onnx and w600k_r50.onnx) are not part of this package, and InsightFace gives them terms of their own: see
+"Models and their terms" in the README.
+
+
+================================================================================
+InsightFace v0.7: LICENSE
+================================================================================
+
+MIT License
+
+Copyright (c) 2022 Jiankang Deng and Jia Guo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

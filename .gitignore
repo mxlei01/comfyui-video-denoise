@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Build output
+build/
+dist/
+*.egg-info/
+
+# Videos and render intermediates never go in git (in any letter case: cameras and phones write .MOV and .MP4)
+*.[mM][oO][vV]
+*.[mM][pP]4
+*.[mM][kK][vV]
+*.partial.*
+*.segments/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+.nvim.lua
+
+# Local credentials and settings
+.env
+.env.*
+!.env.example
+.pypirc
+local.mk
+
+# Local agent notes
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+AGENTS.override.md
+GEMINI.md
+.claude/
+.codex/
+.gemini/
+docs/
