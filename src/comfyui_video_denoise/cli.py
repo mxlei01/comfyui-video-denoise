@@ -339,9 +339,10 @@ def cmd_stabilize(args: argparse.Namespace) -> None:
 
     Before anything is read or written, or RAFT's weights downloaded, it checks that torch finds a CUDA GPU, that the
     folder of RAFT's weights can be worked out, that ffmpeg and ffprobe are on the ``PATH`` and ffmpeg has the
-    encoder, OUT (see :func:`_check_output`), and that SRC and REF are apart from the files the run keeps next to OUT
-    (see :func:`~comfyui_video_denoise.stabilize_video.check_working_files`); then that SRC and REF can be read and have
-    one frame size and length.
+    encoder, OUT (see :func:`_check_output`), that the list joining OUT's segments can name them, and that SRC and REF
+    are apart from the files the run keeps next to OUT (see
+    :func:`~comfyui_video_denoise.stabilize_video.check_working_files`); then that SRC and REF can be read and have one
+    frame size and length.
 
     """
     import torch

@@ -19,6 +19,12 @@ link) stays as it is, and so does the folder then, as does a folder that is a li
 folder is removed at the end. A SRC or REF that is one of the files in the folder or is the partial OUT, and a folder
 name taken by something that is not a folder, are refused before anything is read or written (see
 :func:`check_working_files`).
+
+Names reach ffmpeg and ffprobe as :mod:`comfyui_video_denoise.video` hands them over, so a SRC, REF or OUT named
+``-a.mp4`` or ``a:1.mp4``, and the files the run keeps next to such an OUT, are read or written as those files. The
+join list names the segments so that ffmpeg reads them in the segments folder also when OUT's path holds ``#`` or
+``?`` (see :func:`_join_entry`); an OUT whose path also holds a line break, which would end a line of that list, is
+refused before anything is read or written.
 """
 
 import hashlib
@@ -43,6 +49,7 @@ from .video import (
     SegmentWriter,
     StreamFrames,
     VideoInfo,
+    _ffmpeg_name,
     _same_file,
     check_output,
     count_frames,
@@ -127,18 +134,37 @@ def _partial(out: Path) -> Path:
     return out.with_name(out.stem + ".partial" + out.suffix)
 
 
+def _join_entry(segment: Path, lst: Path) -> str:
+    """Return the line of the join list ``lst`` that names ``segment`` for ffmpeg's concat demuxer.
+
+    The demuxer reads an entry relative to the list's name taken as a URL, in which ``?`` and ``#`` begin a query and
+    a fragment: from a list ``a#b.segments/concat.txt`` it would read ``000000-000600.mp4`` in the folder above, not
+    the segment. A list whose path holds either names each segment in the file protocol's spelling, ``file:PATH``,
+    which the demuxer reads as it is; any other list names it by its bare name, which it reads in the list's folder.
+    The entry is quoted, and a quote in it is closed, escaped and opened again. The demuxer reads the list line by
+    line, so a ``file:PATH`` entry cannot hold a line break: :func:`check_working_files` refuses an OUT whose path
+    would need one.
+
+    """
+    name = f"file:{segment}" if "?" in str(lst) or "#" in str(lst) else segment.name
+    return "file '" + name.replace("'", "'\\''") + "'\n"
+
+
 def check_working_files(src: str | os.PathLike, ref: str | os.PathLike, out: str | os.PathLike) -> None:
-    """Check that the files :func:`stabilize_video` keeps next to ``out`` while it runs are apart from SRC and REF.
+    """Check that the join list can name the segments of ``out``, and that the run's files are apart from SRC and REF.
 
     The run keeps its segments in the folder ``<out without .mp4>.segments``, which must be a folder or not exist yet,
     deletes files of its own names there, and writes OUT to ``<out without .mp4>.partial.mp4`` until it is complete.
+    That folder's path may not hold a line break (LF or CR) together with ``#`` or ``?``: the list that joins the
+    segments would then name each by that path (see :func:`_join_entry`), and ffmpeg reads the list line by line.
     Neither SRC nor REF may be one of the files in that folder, which the run could take for a segment or delete, nor
     the partial OUT, which the run would replace. The inputs are compared as
-    :func:`~comfyui_video_denoise.video.check_output` compares them, by the files they are (``./NAME``, a link and
-    ``file:NAME`` are NAME, and so is a hard link in the folder to NAME); an input that is not a local file, such as a
-    URL, is not compared. A link in the folder counts only where it has one of the names the run gives its files there
-    (such as ``settings.json.partial``, which the run writes through): the run leaves a link of another name, and what
-    it points to, alone. Files in the folder's sub-folders, which the run does not touch, are not compared either.
+    :func:`~comfyui_video_denoise.video.check_output` compares them, by the files they are (``./NAME`` and a link are
+    NAME, and so are ``file:NAME`` where nothing is named so and a hard link in the folder to NAME); an input that is
+    not a local file, such as a URL, is not compared. A link in the folder counts only where it has one of the names
+    the run gives its files there (such as ``settings.json.partial``, which the run writes through): the run leaves a
+    link of another name, and what it points to, alone. Files in the folder's sub-folders, which the run does not
+    touch, are not compared either.
 
     Args:
         src: the version to stabilize.
@@ -146,14 +172,20 @@ def check_working_files(src: str | os.PathLike, ref: str | os.PathLike, out: str
         out: the output .mp4.
 
     Raises:
-        ValueError: "<folder> is not a folder, and the run keeps the segments of OUT <out> there: move it, or choose
-            another OUT"; "SRC <src> is <partial OUT>, the file the run writes OUT <out> to until it is complete:
-            rename it, or choose another OUT"; "SRC <src> is <entry>, one of the files in <folder>, where the run
-            keeps the segments of OUT <out>: move it out of that folder, or choose another OUT" (REF in its place where
-            it is REF).
+        ValueError: "OUT <out> has both a line break and '#' or '?' in its path, so the list that joins its segments
+            cannot name them: choose another OUT" (``out`` as :func:`repr` shows it; checked first); "<folder> is not
+            a folder, and the run keeps the segments of OUT <out> there: move it, or choose another OUT"; "SRC <src> is
+            <partial OUT>, the file the run writes OUT <out> to until it is complete: rename it, or choose another
+            OUT"; "SRC <src> is <entry>, one of the files in <folder>, where the run keeps the segments of OUT <out>:
+            move it out of that folder, or choose another OUT" (REF in its place where it is REF).
 
     """
     seg_dir, partial = _segments_folder(Path(out)), _partial(Path(out))
+    if any(c in str(seg_dir) for c in "#?") and any(c in str(seg_dir) for c in "\n\r"):
+        raise ValueError(
+            f"OUT {os.fsdecode(out)!r} has both a line break and '#' or '?' in its path, so the list that joins its "
+            "segments cannot name them: choose another OUT"
+        )
     if os.path.lexists(seg_dir) and not seg_dir.is_dir():  # a file, or a link to anything but a folder
         raise ValueError(
             f"{seg_dir} is not a folder, and the run keeps the segments of OUT {out} there: move it, or choose "
@@ -351,10 +383,11 @@ def stabilize_video(
         ValueError: if ``flow_scale`` is not more than 0 and at most 1, if ``radius``, ``segment`` or
             ``torch_threads`` is not an integer of at least 1, ``max_frames`` not one of at least 0 or ``sigma`` not
             a finite number of at least about 7.7e-20, if ``out`` does not end in .mp4 or is ``src`` or ``ref``
-            (see :func:`~comfyui_video_denoise.video.check_output`), if the name of ``out``'s segments folder is taken
-            by something that is not a folder, or ``src`` or ``ref`` is one of the files in that folder or the file
-            ``out`` is written to until it is complete (see :func:`check_working_files`; all checked before anything
-            is read or written), if ffprobe cannot read ``src`` or ``ref`` or finds no video stream in it (see
+            (see :func:`~comfyui_video_denoise.video.check_output`), if ``out``'s path holds a line break together
+            with ``#`` or ``?``, if the name of ``out``'s segments folder is taken by something that is not a folder,
+            or ``src`` or ``ref`` is one of the files in that folder or the file ``out`` is written to until it is
+            complete (see :func:`check_working_files`; all checked before anything is read or written), if ffprobe
+            cannot read ``src`` or ``ref`` or finds no video stream in it (see
             :func:`~comfyui_video_denoise.video.probe`), if ``src`` and ``ref`` differ in frame size or length (see
             :func:`check_inputs`), or if the segments of an interrupted run were made with another ``radius``,
             ``sigma``, ``flow_scale``, ``max_frames`` or ``encoder``, or from another ``src`` or ``ref`` file ("SRC is
@@ -410,7 +443,7 @@ def stabilize_video(
         if start != n:
             raise RuntimeError(f"segments reach frame {start}, expected {n}")
     lst = seg_dir / "concat.txt"
-    lst.write_text("".join(f"file '{p.name}'\n" for p in chain))
+    lst.write_bytes(os.fsencode("".join(_join_entry(p, lst) for p in chain)))  # in the encoding of file names
     tmp = _partial(out)
     r = subprocess.run(
         [
@@ -423,9 +456,9 @@ def stabilize_video(
             "-safe",
             "0",
             "-i",
-            str(lst),
+            _ffmpeg_name(lst),
             "-i",
-            str(ref),
+            _ffmpeg_name(ref),
             "-map",
             "0:v",
             "-map",
@@ -439,7 +472,7 @@ def stabilize_video(
             *BT709_TAGS,
             "-movflags",
             "+faststart",
-            str(tmp),
+            _ffmpeg_name(tmp, output=True),
         ],
         check=False,
     )

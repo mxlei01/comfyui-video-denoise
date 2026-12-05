@@ -3,6 +3,14 @@
 Frames move between ffmpeg and torch as 16-bit RGB (``rgb48le``), so 10-bit sources keep their precision. Frame
 numbers always count decoded frames in presentation order, from 0.
 
+A file's name reaches ffmpeg and ffprobe as that file. A relative name that they would read as an option
+(``-clip.mov``) is handed over as ``./NAME``. So is one they would read as a protocol (``clip:1.mov``,
+``file:clip.mov``) where there is an entry of that name (a file, a folder or a link), and, where there is none, an
+output's, which is then a new file, unless it is in the file protocol's spelling ``file:NAME``. Every other name is
+handed over as written: an input that is a URL or another of ffmpeg's protocols stays one, and ``file:NAME``, where
+nothing is named so, is ffmpeg's spelling of the file NAME, as an input and as an output. The checks that compare files
+compare the ones ffmpeg opens.
+
 torch is imported only by the functions that make or take tensors, so the metrics (which fork worker processes)
 can use this module without loading torch.
 """
@@ -103,6 +111,7 @@ def probe(path: str | os.PathLike) -> VideoInfo:
             file; "<path> has no video stream", if it reads the file and finds none (an audio file, for example).
 
     """
+    name = _ffmpeg_name(path)
     r = subprocess.run(
         [
             "ffprobe",
@@ -114,15 +123,15 @@ def probe(path: str | os.PathLike) -> VideoInfo:
             "stream=width,height,nb_frames,r_frame_rate:stream_side_data=rotation",
             "-of",
             "json",
-            str(path),
+            name,
         ],
         capture_output=True,
         text=True,
         check=False,
     )
-    if r.returncode:  # ffprobe's last line gives the reason, after the path
+    if r.returncode:  # ffprobe's last line gives the reason, after the name it was given
         last = (r.stderr.strip().splitlines() or [f"ffprobe exited with status {r.returncode}"])[-1]
-        raise ValueError(f"ffprobe cannot read {path}: {last.removeprefix(f'{path}: ')}")
+        raise ValueError(f"ffprobe cannot read {path}: {last.removeprefix(f'{name}: ')}")
     streams = json.loads(r.stdout).get("streams", [])
     if not streams:
         raise ValueError(f"{path} has no video stream")
@@ -148,7 +157,7 @@ def count_frames(path: str | os.PathLike) -> int:
             "stream=nb_read_packets",
             "-of",
             "csv=p=0",
-            str(path),
+            _ffmpeg_name(path),
         ],
         capture_output=True,
         text=True,
@@ -177,9 +186,51 @@ def ffmpeg_has(kind: str, name: str) -> bool:
     return re.search(rf"^\s*\S+\s+{re.escape(name)}\s", listed, re.MULTILINE) is not None
 
 
+# What libavformat reads as a protocol at the start of a name, instead of a file (url_find_protocol and URL_SCHEME_CHARS
+# in libavformat/avio.c, the same from FFmpeg 5.1 to 8.1): a colon after nothing but letters, digits, "+", "-" and ".",
+# or after nothing at all, as in "clip1:final.mov", ":clip.mov" or "clip:1/final.mov" (in a folder "clip:1"); or
+# "subfile," with a colon anywhere after it.
+_PROTOCOL = re.compile(r"[A-Za-z0-9+.-]*:|subfile,.*:", re.DOTALL)
+
+
+def _ffmpeg_name(path: str | os.PathLike, *, output: bool = False) -> str:
+    """Return the name to give ffmpeg or ffprobe for the file ``path``, in a spelling they read as that file.
+
+    They read a relative name that starts with ``-`` as an option (ffprobe's input, ffmpeg's output; ``-`` alone as
+    standard input or output), and one that begins as :data:`_PROTOCOL` describes as a protocol, ``file:`` among
+    them. Such a name is handed over as ``./NAME``, which they read as the entry NAME here: one that starts with ``-``
+    always, as it names no URL or protocol and ffprobe would otherwise take it for an option (``-report`` writes a log
+    file), and one that looks like a protocol where there is an entry of that name here (a file, a folder or a link),
+    and also where there is none if it is an output other than ``file:NAME``: ffmpeg then writes a new file of that
+    name. Where there is none, an input that looks like a protocol, such as a URL, ``concat:a.mov|b.mov`` or
+    ``file:NAME``, and an output ``file:NAME`` are handed over as written; ffmpeg's file protocol opens NAME for
+    ``file:NAME`` (see :func:`_file_name`). So are a name with a drive (on Windows, where ffmpeg reads ``C:`` as one)
+    and every other name. The name is ``path`` as :func:`os.fsdecode` gives it, as :func:`check_output` reads it too.
+
+    Args:
+        path: the file, as the caller names it.
+        output: whether ffmpeg writes the file; else ffmpeg or ffprobe reads it.
+
+    """
+    name = os.fsdecode(path)
+    if name.startswith("-"):
+        return os.path.join(os.curdir, name)
+    if not _PROTOCOL.match(name) or os.path.splitdrive(name)[0]:
+        return name
+    if os.path.lexists(name) or (output and not name.startswith("file:")):
+        return os.path.join(os.curdir, name)
+    return name
+
+
 def _file_name(path: str | os.PathLike) -> str:
-    """Return the name of the file ffmpeg opens for ``path``: its file protocol reads ``file:NAME`` as ``NAME``."""
-    return os.fsdecode(path).removeprefix("file:")
+    """Return the name of the entry ffmpeg opens for ``path``, as :func:`_ffmpeg_name` hands it over.
+
+    That is ``path`` itself, unless it is ``file:NAME`` and there is no entry of that name here: ffmpeg's file protocol
+    then opens NAME. The name is ``path`` as :func:`os.fsdecode` gives it.
+
+    """
+    name = os.fsdecode(path)
+    return name.removeprefix("file:") if name.startswith("file:") and not os.path.lexists(name) else name
 
 
 def _same_file(a: str | os.PathLike, b: str | os.PathLike) -> bool:
@@ -197,10 +248,10 @@ def check_output(
 ) -> None:
     """Check that the output file ``path`` ends in ``suffix`` and is none of ``inputs``, which writing it would replace.
 
-    The names are compared as ffmpeg opens them, by the files they are (``os.path.samefile``), not by how they are
-    spelled: ``./ref.mp4`` is ``ref.mp4``, and so are a link to it and ``file:ref.mp4``. An input is compared only
-    when it and ``path`` are both files here; one that is not a local file, such as a URL or another of ffmpeg's
-    protocols, is not.
+    The names are compared as ffmpeg opens them (see :func:`_file_name`), by the files they are (``os.path.samefile``),
+    not by how they are spelled: ``./ref.mp4`` is ``ref.mp4``, and so are a link to it and ``file:ref.mp4`` where
+    nothing is named so (a file literally named ``file:ref.mp4`` is that file). An input is compared only when it and
+    ``path`` are both files here; one that is not a local file, such as a URL or another of ffmpeg's protocols, is not.
 
     Args:
         path: the file to be written.
@@ -225,7 +276,7 @@ def read_frames(path: str | os.PathLike, first: int, n: int, width: int, height:
     vf = f"trim=start_frame={first}:end_frame={first + n},setpts=PTS-STARTPTS"
     output = ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-"]
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-vf", vf, *output],
+        ["ffmpeg", "-v", "error", "-i", _ffmpeg_name(path), "-vf", vf, *output],
         capture_output=True,
         check=True,
     ).stdout
@@ -303,7 +354,7 @@ def read_rgb8(path: str | os.PathLike, frames: Sequence[int], width: int, height
                 "-v",
                 "error",
                 "-i",
-                str(path),
+                _ffmpeg_name(path),
                 "-vf",
                 f"select='{'+'.join(chunk)}'",
                 "-fps_mode",
@@ -365,7 +416,7 @@ def write_prores(frames: torch.Tensor, path: str | os.PathLike, fps: str) -> Non
             "yuv422p10le",
             "-vf",
             f"scale=out_color_matrix=bt709:out_range=tv,{TAG_BT709}",
-            str(path),
+            _ffmpeg_name(path, output=True),
         ],
         stdin=subprocess.PIPE,
     )
@@ -390,16 +441,21 @@ def retag_bt709(path: str | os.PathLike) -> None:
     """Retag a ProRes file as Rec.709 in place (stream copy; the pixels are untouched).
 
     ComfyUI's CreateVideo/SaveVideo tag ProRes as sRGB although the pixels are Rec.709 video, which makes players
-    and editing applications show a contrast shift. The retagged copy is written next to the file under a name of
-    its own (``<stem>.<pid>.<random>.retag<suffix>``) and then moved over it, so no other file next to it is touched.
+    and editing applications show a contrast shift. The file is the one ffmpeg opens under the name ``path`` (for
+    ``file:NAME``, NAME, unless there is an entry of that name; see :func:`_file_name`). The retagged copy is written
+    next to it under a name of its own (``<stem>.<pid>.<random>.retag<suffix>``) and then moved over it, so no other
+    file next to it is touched.
 
     Raises:
         subprocess.CalledProcessError: if ffmpeg fails, as for a file that is not ProRes. The file is left as it was,
             and the copy is removed.
 
     """
-    path = Path(path)
+    # ffmpeg reads the name as given: the name of the file it opens, spelled for ffmpeg again, could mean another file.
+    given, path = path, Path(_file_name(path))
     tmp = path.with_name(f"{path.stem}.{os.getpid()}.{secrets.token_hex(4)}.retag{path.suffix}")
+    # The copy is a new local file, also where its name is in the file protocol's spelling (next to a file named so).
+    copy = os.path.join(os.curdir, tmp) if os.fspath(tmp).startswith("file:") else _ffmpeg_name(tmp, output=True)
     try:
         subprocess.run(
             [
@@ -408,7 +464,7 @@ def retag_bt709(path: str | os.PathLike) -> None:
                 "error",
                 "-y",
                 "-i",
-                str(path),
+                _ffmpeg_name(given),
                 "-map",
                 "0",
                 "-c",
@@ -421,7 +477,7 @@ def retag_bt709(path: str | os.PathLike) -> None:
                 "bt709",
                 "-colorspace",
                 "bt709",
-                str(tmp),
+                copy,
             ],
             check=True,
         )
@@ -493,7 +549,7 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
                 "-v",
                 "error",
                 "-i",
-                str(path),
+                _ffmpeg_name(path),
                 *vf,
                 "-fps_mode",
                 "passthrough",
@@ -556,7 +612,7 @@ class StreamFrames:
                 "-threads",
                 str(threads),
                 "-i",
-                str(path),
+                _ffmpeg_name(path),
                 "-map",
                 "0:v:0",
                 *skip,
@@ -670,7 +726,7 @@ class SegmentWriter:
                 *self.encoder,
                 "-movflags",
                 "+faststart",
-                str(self.tmp),
+                _ffmpeg_name(self.tmp, output=True),
             ],
             stdin=subprocess.PIPE,
         )

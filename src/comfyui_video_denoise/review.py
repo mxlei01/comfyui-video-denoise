@@ -11,7 +11,9 @@ Every panel plays from its own first frame (``Panel.first``): ``n`` frames of it
 in a whole-clip review. Excerpts are silent; a whole-clip review has the first panel's sound, if it has any, from the
 same point (``first / fps`` seconds into the file) until its picture ends, or until the sound does if that is sooner.
 A panel whose first frame is past the end of its file raises ValueError before anything is written, and so does an
-``out`` that is one of the panels' files, under any spelling, before anything is read.
+``out`` that is one of the panels' files, under any spelling, before anything is read. Names reach ffmpeg and ffprobe
+as :mod:`comfyui_video_denoise.video` hands them over, so a panel's file or an ``out`` named ``-a.mp4`` or ``a:1.mp4``
+is read or written as that file.
 
 The captions are drawn with the font file :func:`comfyui_video_denoise.config.caption_font` names
 (``COMFYUI_VIDEO_DENOISE_FONT``), which is read each time; a review raises FileNotFoundError before anything is written
@@ -29,7 +31,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from . import config
-from .video import check_output, probe
+from .video import _ffmpeg_name, check_output, probe
 
 # The Rec.709 primaries and transfer, set on the frames of every review: the encoder takes them from there into the
 # stream and the muxer into the container, whatever the inputs were tagged (from ffmpeg 7.1 on, an encode ignores the
@@ -139,15 +141,15 @@ def caption(text: str, x: str = "14", y: str = "14", size: int = 34) -> str:
     )
 
 
-def _ff(args: list[str]) -> None:
-    """Run ffmpeg quietly, overwriting the output; raise if it fails."""
-    subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True)
+def _ff(args: list[str], out: str | os.PathLike) -> None:
+    """Run ffmpeg quietly with ``args``, writing the file ``out`` (overwriting it); raise if it fails."""
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args, _ffmpeg_name(out, output=True)], check=True)
 
 
 def _has_audio(path: str | os.PathLike) -> bool:
     """Return whether ``path`` has an audio stream."""
     args = ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0"]
-    return bool(subprocess.run([*args, str(path)], capture_output=True, text=True, check=True).stdout.strip())
+    return bool(subprocess.run([*args, _ffmpeg_name(path)], capture_output=True, text=True, check=True).stdout.strip())
 
 
 def _rate(fps: str | None, panel: Panel) -> str:
@@ -205,7 +207,7 @@ class _Window:
         pre += self.retime
         if self.n:
             pre += f"loop=loop={self.loops - 1}:size={self.n}:start=0," + self.retime
-        return ["-i", str(p.path)], pre
+        return ["-i", _ffmpeg_name(p.path)], pre
 
     def sound(self, p: Panel) -> str | None:
         """Return the audio filter prefix for whole clips with ``p``'s sound, or None for silence.
@@ -287,7 +289,7 @@ def side_by_side(
     k = len(panels)
     boxes = ",".join(f"drawbox=x={j * width - 2}:y=0:w=4:h={height}:color=white@0.9:t=fill" for j in range(1, k))
     fc = ";".join(parts) + ";" + "".join(f"[p{i}]" for i in range(k)) + f"hstack=inputs={k}:shortest=1,{boxes}[v]"
-    _ff([*args, *_picture(fc), *win.audio(panels[0], panels), *_encoder(fps), str(out)])
+    _ff([*args, *_picture(fc), *win.audio(panels[0], panels), *_encoder(fps)], out)
     return Path(out)
 
 
@@ -324,7 +326,7 @@ def ab(
     sound = win.sound(first)
     if sound is None:
         fc = f"[0:v]{pa}{caption(first.label)}[a];[1:v]{pb}{caption(second.label)}[b];[a][b]concat=n=2:v=1:a=0[v]"
-        _ff([*ia, *ib, *_picture(fc), "-an", *_encoder(fps), str(out)])
+        _ff([*ia, *ib, *_picture(fc), "-an", *_encoder(fps)], out)
     else:
         played = _played([first, second])
         if played is None:  # a file's frames cannot be counted: the whole sound under each clip
@@ -335,7 +337,7 @@ def ab(
             f"[0:v]{pa}{caption(first.label)}[a];[1:v]{pb}{caption(second.label)}[b];"
             f"{sounds};[a][s0][b][s1]concat=n=2:v=1:a=1[v][au]"
         )
-        _ff([*ia, *ib, *_picture(fc), "-map", "[au]", *_encoder(fps), *AUDIO, str(out)])
+        _ff([*ia, *ib, *_picture(fc), "-map", "[au]", *_encoder(fps), *AUDIO], out)
     return Path(out)
 
 
@@ -383,7 +385,7 @@ def split(
         f"drawbox=x={x - 2}:y=0:w=4:h={height}:color=white@0.9:t=fill,{caption(first.label)},"
         f"{caption(second.label, x='w-text_w-14')}[v]"
     )
-    _ff([*ia, *ib, *_picture(fc), *win.audio(first, [first, second], longest=True), *_encoder(fps), str(out)])
+    _ff([*ia, *ib, *_picture(fc), *win.audio(first, [first, second], longest=True), *_encoder(fps)], out)
     return Path(out)
 
 
@@ -442,5 +444,5 @@ def grid(
     parts.append(
         "".join(rows) + (f"vstack=inputs={len(rows)}:shortest=1," if len(rows) > 1 else "") + "format=yuv420p[v]"
     )
-    _ff([*args, *_picture(";".join(parts)), *win.audio(panels[0], panels), *_encoder(fps), str(out)])
+    _ff([*args, *_picture(";".join(parts)), *win.audio(panels[0], panels), *_encoder(fps)], out)
     return Path(out)

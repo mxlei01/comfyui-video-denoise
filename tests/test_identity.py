@@ -1,7 +1,9 @@
 """Test the face-identity helpers and the scorer, with stand-ins for the InsightFace models and on the real ones."""
 
+import json
 import os
 import re
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
@@ -12,6 +14,7 @@ import torch
 from conftest import found, needs_ffmpeg
 
 from comfyui_video_denoise import config, identity
+from comfyui_video_denoise.cli import main
 from comfyui_video_denoise.identity import (
     ARCFACE_DST,
     NoFaceError,
@@ -262,6 +265,82 @@ def test_identity_scores_compare_each_version_at_its_own_frames(
 
 
 FACE = (0.95, np.array([10.0, 10.0, 110.0, 110.0]), ARCFACE_DST * 0.8 + 10)  # confident, 100 px wide, in a crop
+
+
+@needs_ffmpeg
+def test_identity_command_scores_videos_whose_names_ffmpeg_would_misread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check with stand-in models that identity scores ``-clip.mov`` and ``clip:1.mov`` as it scores the clip.
+
+    ``-clip.mov`` is given as ``./-clip.mov`` and after ``--``, ``clip:1.mov`` as it is and as ``./clip:1.mov``, and the
+    reference as ``-ref.mov`` or ``ref:1.mov``. The command reads them with ffprobe, and the scorer their frames with
+    ffmpeg. Without ``./``, ffprobe would take ``-clip.mov`` for an option and ``clip:1.mov`` for the protocol
+    "clip", and the command would stop with a usage error.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    pictures = torch.rand(6, 192, 256, 3, generator=torch.Generator().manual_seed(4))  # a new picture every frame
+    write_prores(pictures, Path("ref.mov"), "25/1")
+    write_prores(pictures.roll(1, 0), Path("clip.mov"), "25/1")  # the same pictures, one frame later
+    for name, source in (("-clip.mov", "clip.mov"), ("clip:1.mov", "clip.mov"), ("-ref.mov", "ref.mov")):
+        shutil.copyfile(source, Path(name))
+    shutil.copyfile("ref.mov", Path("ref:1.mov"))
+    models = tmp_path / "models" / "insightface" / "buffalo_l"
+    models.mkdir(parents=True)
+    for name in identity.MODEL_FILES:  # which the command looks for, and the stand-ins do not read
+        (models / name).touch()
+    monkeypatch.setenv("COMFYUI_VIDEO_DENOISE_MODELS", str(tmp_path / "models"))
+    monkeypatch.setattr(identity, "load_sessions", lambda models_dir=None, threads=16: (object(), PixelRecognizer()))
+    monkeypatch.setattr(identity, "scrfd", lambda sess, img: [FACE])
+
+    def scores(*videos: str, label: str = "new") -> dict[str, Any]:
+        """Return the command's JSON for ``videos``, with the version's ``label`` as ``new``."""
+        main(["identity", "--json", "res.json", *videos])
+        return {"new" if lb == label else lb: v for lb, v in json.loads(Path("res.json").read_text()).items()}
+
+    expected = scores("ref.mov", "new=clip.mov")
+    assert set(expected) == {"new"}
+    assert scores("./-ref.mov", "new=./-clip.mov") == expected
+    assert scores("--", "-ref.mov", "-clip.mov", label="-clip") == expected
+    assert scores("ref:1.mov", "new=clip:1.mov") == expected
+    assert scores("./ref:1.mov", "./clip:1.mov", label="clip:1") == expected
+
+
+@needs_ffmpeg
+def test_identity_command_scores_a_file_named_file_colon_name_as_that_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check with stand-in models that identity scores a file literally named ``file:clip.mov`` as that file.
+
+    The file is a copy of the reference, beside ``clip.mov``, which shows the same pictures one frame later. Given as
+    ``file:clip.mov`` and as ``./file:clip.mov``, it scores as another copy of the reference does. Without ``./``,
+    ffmpeg's file protocol would read clip.mov.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    pictures = torch.rand(6, 192, 256, 3, generator=torch.Generator().manual_seed(4))  # a new picture every frame
+    write_prores(pictures, Path("ref.mov"), "25/1")
+    write_prores(pictures.roll(1, 0), Path("clip.mov"), "25/1")  # the same pictures, one frame later
+    for name in ("copy.mov", "file:clip.mov"):
+        shutil.copyfile("ref.mov", name)
+    models = tmp_path / "models" / "insightface" / "buffalo_l"
+    models.mkdir(parents=True)
+    for name in identity.MODEL_FILES:  # which the command looks for, and the stand-ins do not read
+        (models / name).touch()
+    monkeypatch.setenv("COMFYUI_VIDEO_DENOISE_MODELS", str(tmp_path / "models"))
+    monkeypatch.setattr(identity, "load_sessions", lambda models_dir=None, threads=16: (object(), PixelRecognizer()))
+    monkeypatch.setattr(identity, "scrfd", lambda sess, img: [FACE])
+
+    def scores(version: str) -> dict[str, Any]:
+        """Return the command's JSON for the reference and ``version``, labelled new."""
+        main(["identity", "--json", "res.json", "ref.mov", f"new={version}"])
+        return json.loads(Path("res.json").read_text())
+
+    expected = scores("copy.mov")
+    assert scores("clip.mov") != expected
+    for version in ("file:clip.mov", "./file:clip.mov"):
+        assert scores(version) == expected
 
 
 @needs_ffmpeg
