@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ from conftest import (
     with_tone,
 )
 
+import comfyui_video_denoise.stabilize_video as stabilize_video_module
 from comfyui_video_denoise import video
 from comfyui_video_denoise.stabilize_video import _fingerprint, segment_chain, stabilize_video
 from comfyui_video_denoise.video import (
@@ -127,6 +129,79 @@ def test_probe_names_a_file_it_cannot_read_and_ffprobes_reason(tmp_path: Path, n
         assert str(path) not in message
 
 
+def test_probe_names_a_file_ffmpeg_would_misread_as_it_is_given_with_ffprobes_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check probe's ValueError for a file named ``-NAME`` or ``NAME:1``: the name as given, then ffprobe's reason.
+
+    ffprobe gets ``./NAME`` and gives its reason after that name, which is left out. Without ``./``, ffprobe would
+    take ``-folder.mov`` for an option and ``folder:1.mov`` for the protocol "folder", and give no reason about it.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    for name in ("-folder.mov", "folder:1.mov"):
+        Path(name).mkdir()
+    for name in ("-text.mov", "text:1.mov"):
+        Path(name).write_text("not a video\n")
+    for name, reason in [
+        ("-folder.mov", "Is a directory"),
+        ("folder:1.mov", "Is a directory"),
+        ("-text.mov", None),  # ffprobe's own words, which may differ between its versions
+        ("text:1.mov", None),
+    ]:
+        with pytest.raises(ValueError, match=f"^ffprobe cannot read {re.escape(name)}: ") as refused:
+            probe(name)
+        message = str(refused.value).removeprefix(f"ffprobe cannot read {name}: ")
+        if reason:
+            assert message == reason
+        else:  # a reason, without the name again
+            assert message
+            assert name not in message
+
+
+def test_probe_of_a_missing_file_named_as_an_option_hands_ffprobe_no_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that a missing ``-report`` is a missing file to ffprobe, which writes nothing, and to count_frames.
+
+    Without ``./``, ffprobe would take it for its option -report and write a log file into the working folder,
+    which SECURITY.md calls worth reporting.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="^ffprobe cannot read -report: No such file or directory$"):
+        probe("-report")
+    assert count_frames("-report") == -1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_probe_and_read_frames_take_file_colon_name_for_the_entry_of_that_name_where_there_is_one(
+    tmp_path: Path, clip: tuple[Path, torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that ``file:NAME`` is the entry named so, beside a video NAME, and NAME only where there is none.
+
+    A file named ``file:a.mov`` (a 5-frame cut of the 20-frame ``a.mov``) is read, also as a ``Path``; a folder named
+    so is reported as ``Is a directory``, and a link named so to a missing file as ``No such file or directory``.
+    Without ``./``, ffmpeg's file protocol would open NAME for each.
+
+    """
+    path, _ = clip
+    monkeypatch.chdir(tmp_path)
+    for name in ("a.mov", "b.mov", "c.mov", "d.mov"):
+        shutil.copyfile(path, name)
+    cut = ["ffmpeg", "-v", "error", "-i", "a.mov", "-frames:v", "5", "-c", "copy", "-f", "mov", "./file:a.mov"]
+    subprocess.run(cut, check=True)
+    Path("file:b.mov").mkdir()
+    Path("file:c.mov").symlink_to("missing.mov")
+    for given in ("file:a.mov", Path("file:a.mov")):
+        assert (probe(given).frames, count_frames(given)) == (5, 5)
+        assert torch.equal(read_frames(given, 0, 5, 64, 48), read_frames("a.mov", 0, 5, 64, 48))
+    for name, reason in [("file:b.mov", "Is a directory"), ("file:c.mov", "No such file or directory")]:
+        with pytest.raises(ValueError, match=f"^{re.escape(f'ffprobe cannot read {name}: {reason}')}$"):
+            probe(name)
+    assert probe("file:d.mov").frames == 20  # ffmpeg's spelling of d.mov
+
+
 def test_probe_of_a_file_without_a_video_stream_says_so(tmp_path: Path) -> None:
     """Check that a file without a video stream, a sound file here, raises ValueError that says so; not IndexError."""
     sound = tmp_path / "tone.m4a"
@@ -176,6 +251,243 @@ def test_check_output_refuses_an_input_under_any_spelling_and_another_suffix(tmp
     for out in ("out.mov", "out", "out.mp4.partial"):
         with pytest.raises(ValueError, match=f"^{re.escape(out)} does not end in .mp4$"):
             video.check_output(out, [], suffix=".mp4")
+
+
+def test_check_output_compares_a_file_named_file_colon_name_as_that_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that a file literally named ``file:x.mp4``, beside ``x.mp4``, is compared as that file, as ffmpeg opens it.
+
+    So it is not ``x.mp4``, as an output or as an input: neither replaces the other. Under any spelling it is itself,
+    and is refused as an output that is also an input. A folder or a link named so is that entry too. Without the rule
+    that an entry named so is that entry, the output ``file:x.mp4`` would be compared as ``x.mp4``.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    Path("x.mp4").write_text("x")
+    Path("file:x.mp4").write_text("the file named file:x.mp4")
+    video.check_output("file:x.mp4", ["x.mp4"], suffix=".mp4")
+    video.check_output("x.mp4", ["file:x.mp4", Path("file:x.mp4")], suffix=".mp4")
+    for name in ("d.mp4", "l.mp4"):
+        Path(name).write_text(name)
+    Path("file:d.mp4").mkdir()
+    Path("file:l.mp4").symlink_to("gone.mp4")  # ffmpeg writes gone.mp4 through it
+    video.check_output("file:d.mp4", ["d.mp4"], suffix=".mp4")
+    video.check_output("file:l.mp4", ["l.mp4"], suffix=".mp4")
+    for out, given in [
+        ("file:x.mp4", tmp_path / "file:x.mp4"),
+        ("file:x.mp4", "./file:x.mp4"),
+        (Path("file:x.mp4"), "file:x.mp4"),
+        (tmp_path / "file:x.mp4", "file:x.mp4"),
+    ]:
+        with pytest.raises(ValueError, match=f"^{re.escape(str(out))} is one of the inputs, which it would replace$"):
+            video.check_output(out, ["x.mp4", given], suffix=".mp4")
+
+
+class _BytesPath:
+    """A path whose ``os.fspath`` is bytes, as ``os.PathLike`` allows."""
+
+    def __init__(self, name: bytes) -> None:
+        self.name = name
+
+    def __fspath__(self) -> bytes:
+        """Return the name."""
+        return self.name
+
+
+# A name as a caller gives it, whether ffmpeg writes it (else it reads it), the entries made here first (copies of a
+# clip; a name that ends in "/" is a folder), and the name ffmpeg and ffprobe are to get.
+_SPELLINGS: list[tuple[str | os.PathLike, bool, list[str], str]] = [
+    ("clip.mov", False, ["clip.mov"], "clip.mov"),
+    ("dir/clip.mov", False, ["dir/clip.mov"], "dir/clip.mov"),
+    ("./clip.mov", False, ["clip.mov"], "./clip.mov"),
+    ("/abs/clip.mov", False, [], "/abs/clip.mov"),
+    ("../clip.mov", False, [], "../clip.mov"),
+    ("my clip.mov", False, ["my clip.mov"], "my clip.mov"),
+    ("my clip.mov", True, [], "my clip.mov"),
+    ("-clip.mov", False, ["-clip.mov"], "./-clip.mov"),
+    ("-clip.mov", False, [], "./-clip.mov"),  # no such file, and still no option
+    ("-report", False, [], "./-report"),  # an option with which ffprobe writes a log file
+    ("-clip.mov", True, [], "./-clip.mov"),
+    ("./-clip.mov", False, ["-clip.mov"], "./-clip.mov"),
+    ("-", False, ["-"], "./-"),  # ffmpeg's standard input, but here a file of that name
+    ("-", False, [], "./-"),
+    ("-", True, [], "./-"),
+    ("clip:1.mov", False, ["clip:1.mov"], "./clip:1.mov"),
+    ("clip:1.mov", False, [], "clip:1.mov"),
+    ("clip:1.mov", True, [], "./clip:1.mov"),
+    ("./clip:1.mov", False, ["clip:1.mov"], "./clip:1.mov"),
+    (":clip.mov", False, [":clip.mov"], "./:clip.mov"),  # the protocol "", which ffmpeg does not have either
+    ("x.y+z-1:clip.mov", False, ["x.y+z-1:clip.mov"], "./x.y+z-1:clip.mov"),
+    ("subfile,x:clip.mov", False, ["subfile,x:clip.mov"], "./subfile,x:clip.mov"),
+    ("subfile,a\nb:clip.mov", False, ["subfile,a\nb:clip.mov"], "./subfile,a\nb:clip.mov"),  # also over a line break
+    ("clip_1:x.mov", False, ["clip_1:x.mov"], "clip_1:x.mov"),  # "_" ends the protocol's characters
+    ("my clip:1.mov", False, ["my clip:1.mov"], "my clip:1.mov"),  # and so does " "
+    ("C:clip.mov", False, ["C:clip.mov"], "./C:clip.mov"),  # only looks like a Windows drive here
+    ("C:clip.mov", False, [], "C:clip.mov"),
+    ("dir/clip:1.mov", False, ["dir/clip:1.mov"], "dir/clip:1.mov"),  # a colon after a slash
+    ("clip:1/x.mov", False, ["clip:1/x.mov"], "./clip:1/x.mov"),  # in a folder that looks like a protocol
+    ("clip:1/x.mov", True, ["clip:1/"], "./clip:1/x.mov"),
+    ("http://host/x.mp4", False, [], "http://host/x.mp4"),
+    ("http://host/x.mp4", True, ["http://host/"], "./http://host/x.mp4"),  # an output is a file here
+    ("concat:a.mov|b.mov", False, ["a.mov", "b.mov"], "concat:a.mov|b.mov"),
+    ("file:clip.mov", False, ["clip.mov"], "file:clip.mov"),  # ffmpeg's spelling of clip.mov
+    ("file:clip.mov", False, ["clip.mov", "file:clip.mov"], "./file:clip.mov"),  # a file named so is that file
+    ("file:clip.mov", True, ["clip.mov"], "file:clip.mov"),
+    ("file:clip.mov", True, ["clip.mov", "file:clip.mov"], "./file:clip.mov"),
+    ("file:new.mov", True, [], "file:new.mov"),
+    ("file:-clip.mov", False, ["-clip.mov"], "file:-clip.mov"),
+    ("file:dir", False, ["file:dir/"], "./file:dir"),  # a folder named so
+    ("file:dir/clip.mov", False, ["file:dir/clip.mov"], "./file:dir/clip.mov"),
+    (Path("clip.mov"), False, ["clip.mov"], "clip.mov"),
+    (Path("./-clip.mov"), False, ["-clip.mov"], "./-clip.mov"),
+    (Path("clip:1.mov"), True, [], "./clip:1.mov"),
+    (_BytesPath(b"clip:1.mov"), False, ["clip:1.mov"], "./clip:1.mov"),
+    (_BytesPath(b"clip.mov"), False, ["clip.mov"], "clip.mov"),
+]
+
+
+def _spelling_id(given: str | os.PathLike, output: bool, made: list[str]) -> str:
+    """Return the test id of a row of :data:`_SPELLINGS`: the name, in or out, its type and the files made."""
+    made_here = f"-made={','.join(made)}" if made else ""
+    return f"{os.fsdecode(given)}-{'out' if output else 'in'}-{type(given).__name__}{made_here}"
+
+
+@pytest.mark.parametrize(
+    ("given", "output", "made", "expected"),
+    _SPELLINGS,
+    ids=[_spelling_id(given, output, made) for given, output, made, _ in _SPELLINGS],
+)
+def test_ffmpeg_name_spells_a_file_as_ffmpeg_reads_it_and_other_names_as_written(
+    given: str | os.PathLike,
+    output: bool,
+    made: list[str],
+    expected: str,
+    tmp_path: Path,
+    clip: tuple[Path, torch.Tensor],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check the name an argument list of ffmpeg or ffprobe gets for each of a table of names.
+
+    A relative name that starts with ``-``, which ffprobe would read as an option, always gets ``./``. So does one that
+    libavformat would read as a protocol, ``file:NAME`` among them, where there is an entry of that name here, and
+    where there is none, as an output, unless it is ``file:NAME``. Every other name stays as written, which for a
+    ``str`` and a ``Path`` is ``str(path)``; ``file:NAME``, where nothing is named so, is ffmpeg's spelling of NAME.
+    ffprobe reads each input whose file (as ``video._file_name`` gives it) is a file here, as that file; ffmpeg writes
+    each output, whose folder is made here, as that file and no other. A file named ``file:...`` is made as a 5-frame
+    cut of the 20-frame clip, so that the frames ffprobe counts tell which of the two it read.
+
+    """
+    path, _ = clip
+    (tmp_path / "here").mkdir()
+    monkeypatch.chdir(tmp_path / "here")  # beside it, the clip: ../clip.mov
+    for name in made:
+        if name.endswith("/"):
+            Path(name).mkdir(parents=True)
+            continue
+        Path(name).parent.mkdir(parents=True, exist_ok=True)
+        if name.startswith("file:"):  # a 5-frame cut, which tells it from a copy of the clip
+            cut = ["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "5", "-c", "copy", "-f", "mov"]
+            subprocess.run([*cut, os.path.join(os.curdir, name)], check=True)
+            assert count_frames(Path.cwd() / name) == 5
+        else:
+            shutil.copyfile(path, Path(name))
+    name = video._ffmpeg_name(given, output=output)
+    assert name == expected
+    if isinstance(given, (str, Path)) and not output and expected == os.fsdecode(given):
+        assert name == str(given)
+    file = video._file_name(given)  # the file ffmpeg is to open
+    args = ["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets"]
+    if not output and os.path.isfile(file):
+        read = subprocess.run(["ffprobe", *args, "-of", "csv=p=0", name], capture_output=True, text=True, check=True)
+        assert read.stdout.strip() == ("5" if file.startswith("file:") else "20")
+    if output:  # over a file of that name, if there is one
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(path), "-c", "copy", "-f", "mov", name], check=True)
+        assert count_frames(Path.cwd() / file) == 20
+        assert sorted(os.listdir()) == sorted({Path(entry).parts[0] for entry in [*made, file]})
+
+
+def test_ffmpeg_name_leaves_a_name_with_a_drive_as_written_where_ffmpeg_reads_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that where ffmpeg reads ``C:`` as a drive (on Windows), names with one are handed over as written.
+
+    The test lends Windows' rule for a drive (``ntpath.splitdrive``, which takes the second character being ``:`` as
+    libavformat's is_dos_path does there) to ``os.path``. A file of the name is here, which elsewhere gets ``./``.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    Path("C:clip.mov").touch()
+    monkeypatch.setattr(os.path, "splitdrive", ntpath.splitdrive)
+    assert video._ffmpeg_name("C:clip.mov") == "C:clip.mov"
+    assert video._ffmpeg_name("C:\\clips\\out.mp4", output=True) == "C:\\clips\\out.mp4"
+    assert video._ffmpeg_name("-clip.mov", output=True) == os.path.join(os.curdir, "-clip.mov")
+
+
+@pytest.mark.parametrize("name", ["-clip.mov", "clip:1.mov"])
+def test_video_functions_read_a_file_whose_name_ffmpeg_would_misread(
+    name: str, tmp_path: Path, clip: tuple[Path, torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that the readers give for ``name``, as a ``str`` and as a ``Path``, what they give for ``clip.mov``.
+
+    They are probe, count_frames, read_frames, read_rgb8, StreamFrames and decode_luma. Without ``./``, ffprobe
+    would take ``-clip.mov`` for an option, and ffmpeg and ffprobe would take ``clip:1.mov`` for the protocol "clip".
+
+    """
+    path, _ = clip
+    monkeypatch.chdir(tmp_path)
+    shutil.copyfile(path, Path(name))
+
+    def read(given: str | Path, cache: str) -> list[Any]:
+        """Return what each reader gives for ``given``, decoding its luma into ``cache``."""
+        with StreamFrames(given, 20, 64, 48, first=2) as s:
+            streamed = torch.stack([s[i] for i in range(3)])
+        decode_luma(given, cache, 64, 48, 2, 5)
+        frames = read_frames(given, 3, 4, 64, 48)
+        return [
+            probe(given),
+            count_frames(given),
+            frames,
+            read_rgb8(given, [1, 4, 9], 64, 48),
+            streamed,
+            np.load(cache),
+        ]
+
+    expected = read("clip.mov", "ordinary.npy")
+    assert expected[:2] == [video.VideoInfo(64, 48, 20, "60000/1001"), 20]
+    for k, given in enumerate((name, Path(name))):
+        got = read(given, f"luma{k}.npy")
+        assert got[:2] == expected[:2]
+        assert all(np.array_equal(a, b) for a, b in zip(got[2:], expected[2:], strict=True))
+
+
+@pytest.mark.parametrize("name", ["-clip.mov", "clip:1.mov"])
+def test_video_functions_write_a_file_whose_name_ffmpeg_would_misread(
+    name: str, tmp_path: Path, clip: tuple[Path, torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that write_prores, retag_bt709 and SegmentWriter write the files such names say, and no other file.
+
+    The ProRes file reads back as the clip does, the retag sets the Rec.709 tags, and the segment writer keeps its
+    segment in a folder named ``-clip.segments`` or ``clip:1.segments``. Without ``./``, ffmpeg would take each
+    output for an option or a protocol.
+
+    """
+    path, noisy = clip
+    monkeypatch.chdir(tmp_path)
+    write_prores(noisy, name, "60000/1001")
+    assert torch.equal(read_frames(name, 0, 20, 64, 48), read_frames(path, 0, 20, 64, 48))
+    srgb = Path(name.replace("clip", "srgb"))  # -srgb.mov, srgb:1.mov
+    tag_srgb(path, tmp_path / "srgb.mov").rename(srgb)
+    retag_bt709(srgb)
+    assert (prores_tags(srgb), colr_tags(srgb)) == (REC709, REC709)
+    seg_dir = Path(name.replace(".mov", ".segments"))
+    seg_dir.mkdir()
+    with SegmentWriter(seg_dir, 64, 48, "60000/1001", 4, 4, encoder=X265_MAIN10, log=lambda m: None) as w:
+        for t in range(4):
+            w.write(t, noisy[t])
+    assert [p.name for p in seg_dir.iterdir()] == ["000000-000004.mp4"]
+    assert count_frames(seg_dir / "000000-000004.mp4") == 4
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(["clip.mov", name, srgb.name, seg_dir.name])
 
 
 def test_read_rgb8_returns_exactly_the_listed_frames(clip: tuple[Path, torch.Tensor]) -> None:
@@ -454,6 +766,40 @@ def test_retag_bt709_touches_no_other_file_next_to_the_one_it_retags(
             retag_bt709(path)
     assert own.read_bytes() == b"the caller's own file"
     assert sorted(p.name for p in tmp_path.iterdir()) == names
+
+
+def test_retag_bt709_retags_the_file_that_file_colon_name_means_and_leaves_nothing_behind(
+    tmp_path: Path, clip: tuple[Path, torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check retag_bt709 on ``file:NAME``: the file NAME, or the file literally named ``file:NAME`` where there is one.
+
+    The other file stays as it was, and no copy is left next to either, also where ffmpeg fails on a file that is not
+    ProRes. Without the copy named as ffmpeg writes it, the retag would end in FileNotFoundError after ffmpeg had
+    written the copy, which would stay, and the file would keep its sRGB tags. ``./file:x.mov`` and ``file:file:x.mov``
+    name a file literally named ``file:x.mov``, which is not there: ffmpeg fails, and no such file is made. Without the
+    name handed to ffmpeg as given, either would retag a copy of x.mov into a new file named ``file:x.mov``.
+
+    """
+    path, _ = clip
+    monkeypatch.chdir(tmp_path)  # where the clip is
+    tag_srgb(path, tmp_path / "x.mov")
+    tag_srgb(path, tmp_path / "y.mov")
+    shutil.copyfile("y.mov", "file:y.mov")
+    for name in ("t.mov", "file:u.mov"):
+        Path(name).write_text("not a video\n")
+    unchanged = {name: Path(name).read_bytes() for name in ("y.mov", "t.mov", "file:u.mov")}
+    retag_bt709("file:x.mov")
+    assert (prores_tags("x.mov"), colr_tags("x.mov")) == (REC709, REC709)
+    retag_bt709("file:y.mov")
+    assert (prores_tags("file:y.mov"), colr_tags("file:y.mov")) == (REC709, REC709)
+    unchanged["x.mov"] = Path("x.mov").read_bytes()
+    # t.mov, the file named file:u.mov, and twice a file named file:x.mov, which is not here
+    for name in ("file:t.mov", "file:u.mov", "./file:x.mov", "file:file:x.mov"):
+        with pytest.raises(subprocess.CalledProcessError):
+            retag_bt709(name)
+    assert {name: Path(name).read_bytes() for name in unchanged} == unchanged
+    files = ["clip.mov", "x.mov", "y.mov", "file:y.mov", "t.mov", "file:u.mov"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(files)
 
 
 def test_stream_frames_from_an_offset_matches_read_frames(clip: tuple[Path, torch.Tensor]) -> None:
@@ -743,6 +1089,186 @@ def test_resumed_run_matches_an_uninterrupted_run(tmp_path: Path, clip: tuple[Pa
     assert not seg_dir.exists()
     assert count_frames(out) == count_frames(full) == 20
     assert np.array_equal(_decode(out, 20), _decode(full, 20))
+
+
+def test_stabilize_video_reads_and_writes_files_whose_names_ffmpeg_would_misread(
+    tmp_path: Path, clip: tuple[Path, torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check runs whose SRC, REF and OUT are named ``-NAME`` or ``NAME:1``: the frames of a run with ordinary names.
+
+    A run that crashed continues; each leaves only OUT behind, in its join list's and segments' folder too. The checks
+    still compare files: an OUT ``./-o.mp4`` that is SRC ``-o.mp4`` is refused, and so is a SRC that is one of the
+    files in OUT's segments folder ``-w.segments``. Without ``./``, ffprobe would take ``-src.mov`` for an option,
+    ffmpeg ``ref:1.mov`` for the protocol "ref", and the first segment of ``-o.mp4`` and ``o:1.mp4`` would fail.
+
+    """
+    path, _ = clip
+    monkeypatch.chdir(tmp_path)
+    kw: dict[str, Any] = {
+        "radius": 2,
+        "sigma": 10.0,
+        "segment": 6,
+        "device": "cpu",
+        "encoder": X265_MAIN10,
+        "log": lambda m: None,
+        "torch_threads": torch.get_num_threads(),  # keep this process's setting for the tests that follow
+    }
+    expected = _decode(stabilize_video("clip.mov", "clip.mov", "full.mp4", raft=ZeroFlowRaft(), **kw), 20)
+    for name in ("-src.mov", "ref:1.mov"):
+        shutil.copyfile(path, Path(name))
+    for src, ref, out in [("-src.mov", "ref:1.mov", "-o.mp4"), (Path("ref:1.mov"), "./-src.mov", "o:1.mp4")]:
+        assert stabilize_video(src, ref, out, raft=ZeroFlowRaft(), **kw) == Path(out)
+        assert np.array_equal(_decode(Path(out), 20), expected)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        stabilize_video("-src.mov", "ref:1.mov", "./-r.mp4", raft=ZeroFlowRaft(fail_after=13), **kw)
+    assert sorted(p.name for p in Path("-r.segments").glob("*.mp4")) == ["000000-000006.mp4", "000006-000012.mp4"]
+    stabilize_video("-src.mov", "ref:1.mov", "./-r.mp4", raft=ZeroFlowRaft(), **kw)
+    assert np.array_equal(_decode(Path("-r.mp4"), 20), expected)
+    files = ["clip.mov", "full.mp4", "-src.mov", "ref:1.mov", "-o.mp4", "o:1.mp4", "-r.mp4"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(files)
+    with pytest.raises(ValueError, match=f"^{re.escape('./-o.mp4 is one of the inputs, which it would replace')}$"):
+        stabilize_video("-o.mp4", "ref:1.mov", "./-o.mp4", raft=ZeroFlowRaft(), **kw)
+    Path("-w.segments").mkdir()
+    shutil.copyfile(path, Path("-w.segments/000000-000006.mp4"))
+    refused = "SRC -w.segments/000000-000006.mp4 is -w.segments/000000-000006.mp4, one of the files in -w.segments"
+    with pytest.raises(ValueError, match=f"^{re.escape(refused)}, "):
+        stabilize_video("-w.segments/000000-000006.mp4", "ref:1.mov", "-w.mp4", raft=ZeroFlowRaft(), **kw)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([*files, "-w.segments"])
+
+
+def test_stabilize_video_joins_its_own_segments_when_outs_name_holds_hash_or_question_mark(
+    tmp_path: Path, clip: tuple[Path, torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check runs whose OUT's path holds ``#`` or ``?``: the frames of a run with an ordinary name, from its segments.
+
+    Segments of other frames under the run's segment names lie in the working folder. With bare names in the join
+    list, ffmpeg's concat demuxer would join them into OUT instead of the run's own (it reads the list's entries
+    relative to the list's name taken as a URL, in which ``#`` and ``?`` begin a fragment and a query), and the run
+    would delete its own. They stay as they are, and each run leaves only OUT behind.
+
+    """
+    path, noisy = clip
+    monkeypatch.chdir(tmp_path)
+    kw: dict[str, Any] = {
+        "radius": 2,
+        "sigma": 10.0,
+        "segment": 6,
+        "device": "cpu",
+        "encoder": X265_MAIN10,
+        "log": lambda m: None,
+        "torch_threads": torch.get_num_threads(),  # keep this process's setting for the tests that follow
+    }
+    expected = _decode(stabilize_video("clip.mov", "clip.mov", "full.mp4", raft=ZeroFlowRaft(), **kw), 20)
+    (tmp_path / "other").mkdir()
+    with SegmentWriter(tmp_path / "other", 64, 48, "60000/1001", 20, 6, encoder=X265_MAIN10, log=lambda m: None) as w:
+        for t in range(20):
+            w.write(t, 1 - noisy[t])
+    decoys: dict[str, bytes] = {}
+    for p in sorted((tmp_path / "other").iterdir()):
+        decoys[p.name] = p.read_bytes()
+        p.rename(tmp_path / p.name)
+    (tmp_path / "other").rmdir()
+    (tmp_path / "x#y").mkdir()
+    outs = ["a#b.mp4", "q?x.mp4", "it's#1.mp4", "o:1#2.mp4", tmp_path / "x#y" / "o.mp4"]
+    for out in outs:
+        assert stabilize_video("clip.mov", "clip.mov", out, raft=ZeroFlowRaft(), **kw) == Path(out)
+        assert np.array_equal(_decode(Path(out), 20), expected)
+    assert {name: (tmp_path / name).read_bytes() for name in decoys} == decoys
+    files = ["clip.mov", "full.mp4", *decoys, "a#b.mp4", "q?x.mp4", "it's#1.mp4", "o:1#2.mp4", "x#y"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(files)
+    assert [p.name for p in (tmp_path / "x#y").iterdir()] == ["o.mp4"]
+
+
+def test_stabilize_video_refuses_an_out_whose_path_holds_a_line_break_and_hash_or_question_mark(
+    tmp_path: Path, clip: tuple[Path, torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that an OUT whose path holds a line break (LF or CR) and ``#`` or ``?`` is refused before anything is made.
+
+    The join list, which ffmpeg reads line by line, cannot name such an OUT's segments. Without the check, a run whose
+    OUT is ``v.mp4``, a line break and ``#.mp4``, beside a 5-frame video ``v.mp4``, would join ``file:v.mp4`` once for
+    each of its four segments (the rest of each line being a comment) and end without an error; the other runs would
+    fail at the join, after every frame is stabilized. The check comes first: where a file takes the name of an OUT's
+    segments folder, the OUT is refused for its path. An OUT whose path holds only a line break, or only ``?``, gives
+    the frames of an ordinary run.
+
+    """
+    path, noisy = clip
+    monkeypatch.chdir(tmp_path)
+    kw: dict[str, Any] = {
+        "radius": 2,
+        "sigma": 10.0,
+        "segment": 6,
+        "device": "cpu",
+        "encoder": X265_MAIN10,
+        "log": lambda m: None,
+        "torch_threads": torch.get_num_threads(),  # keep this process's setting for the tests that follow
+    }
+    expected = _decode(stabilize_video("clip.mov", "clip.mov", "full.mp4", raft=ZeroFlowRaft(), **kw), 20)
+    with SegmentWriter(tmp_path, 64, 48, "60000/1001", 5, 5, encoder=X265_MAIN10, log=lambda m: None) as w:
+        for t in range(5):
+            w.write(t, 1 - noisy[t])
+    (tmp_path / "000000-000005.mp4").rename("v.mp4")
+    for folder in ("lf\ndir", "h#dir"):
+        Path(folder).mkdir()
+    Path("a#b\nc.segments").write_text("a file that takes the segments folder's name\n")  # refused first for its path
+    before = {p: p.read_bytes() if p.is_file() else None for p in tmp_path.rglob("*")}
+    outs = ["v.mp4\n#.mp4", "a#b\nc.mp4", "q?x\ny.mp4", "a#b\rc.mp4", "a\nb#c.mp4", "lf\ndir/o#1.mp4", "h#dir/o\n1.mp4"]
+    for out in outs:
+        refused = f"OUT {out!r} has both a line break and '#' or '?' in its path, so the list that joins its segments"
+        with pytest.raises(ValueError, match=f"^{re.escape(refused)} cannot name them: choose another OUT$"):
+            stabilize_video("clip.mov", "clip.mov", out, raft=ZeroFlowRaft(), **kw)
+        assert {p: p.read_bytes() if p.is_file() else None for p in tmp_path.rglob("*")} == before
+    for out in ("n\nl.mp4", "q?l.mp4"):
+        assert stabilize_video("clip.mov", "clip.mov", out, raft=ZeroFlowRaft(), **kw) == Path(out)
+        assert np.array_equal(_decode(Path(out), 20), expected)
+    files = ["clip.mov", "full.mp4", "v.mp4", "lf\ndir", "h#dir", "a#b\nc.segments", "n\nl.mp4", "q?l.mp4"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(files)
+
+
+def test_stabilize_video_reads_a_src_named_file_colon_name_as_that_file(
+    tmp_path: Path, clip: tuple[Path, torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check a run whose SRC is a file literally named ``file:clip.mov``, beside ``clip.mov``: that file is stabilized.
+
+    Its frames are other pictures than clip.mov's. Without ``./``, ffmpeg's file protocol would read clip.mov.
+
+    """
+    path, noisy = clip
+    monkeypatch.chdir(tmp_path)
+    kw: dict[str, Any] = {
+        "radius": 2,
+        "sigma": 10.0,
+        "segment": 6,
+        "device": "cpu",
+        "encoder": X265_MAIN10,
+        "log": lambda m: None,
+        "torch_threads": torch.get_num_threads(),  # keep this process's setting for the tests that follow
+    }
+    write_prores(1 - noisy, Path("other.mov"), "60000/1001")
+    shutil.copyfile("other.mov", "file:clip.mov")
+    expected = _decode(stabilize_video("other.mov", path, "full.mp4", raft=ZeroFlowRaft(), **kw), 20)
+    assert not np.array_equal(_decode(stabilize_video(path, path, "clip.mp4", raft=ZeroFlowRaft(), **kw), 20), expected)
+    assert stabilize_video("file:clip.mov", "clip.mov", "o.mp4", raft=ZeroFlowRaft(), **kw) == Path("o.mp4")
+    assert np.array_equal(_decode(Path("o.mp4"), 20), expected)
+
+
+@pytest.mark.parametrize(
+    ("folder", "entry"),
+    [
+        ("o.segments", "file '000000-000006.mp4'\n"),
+        ("/abs/my clip:1.segments", "file '000000-000006.mp4'\n"),
+        ("./-o.segments", "file '000000-000006.mp4'\n"),
+        ("a#b.segments", "file 'file:a#b.segments/000000-000006.mp4'\n"),
+        ("dir/q?x.segments", "file 'file:dir/q?x.segments/000000-000006.mp4'\n"),
+        ("/abs/x#y/it's.segments", "file 'file:/abs/x#y/it'\\''s.segments/000000-000006.mp4'\n"),
+    ],
+)
+def test_join_list_names_a_segment_by_its_bare_name_unless_the_lists_name_holds_hash_or_question_mark(
+    folder: str, entry: str
+) -> None:
+    """Check the join list's line for a segment: its bare name, or ``file:PATH`` quoted for the list."""
+    segment = Path(folder) / "000000-000006.mp4"
+    assert stabilize_video_module._join_entry(segment, Path(folder) / "concat.txt") == entry
 
 
 def test_a_run_with_other_settings_does_not_continue_an_interrupted_one(

@@ -147,10 +147,11 @@ comfyui-video-denoise --version
 ```
 
 - **`stabilize`:** stabilizes SRC with motion read from REF and copies REF's audio. It encodes HEVC Main 10 with
-  NVENC, at a variable bitrate that aims at 80 Mbps with peaks of 100 Mbps. OUT must end in `.mp4`, be in a folder
-  that exists and takes new files, and be neither SRC nor REF under any spelling (`./graded.mp4` is `graded.mp4`, and
-  so is `file:graded.mp4`, ffmpeg's spelling of it), and SRC and REF must have one frame size and length; otherwise
-  the command stops with a usage error before it reads a frame.
+  NVENC, at a variable bitrate that aims at 80 Mbps with peaks of 100 Mbps. OUT must end in `.mp4`, be in a folder that
+  exists and takes new files, not hold both a line break and `#` or `?` in its path (the list that joins its segments,
+  which ffmpeg reads line by line, could not name them), and be neither SRC nor REF under any spelling (`./graded.mp4`
+  is `graded.mp4`, and so is `file:graded.mp4`, ffmpeg's spelling of it where nothing is named so), and SRC and REF must
+  have one frame size and length; otherwise the command stops with a usage error before it reads a frame.
   The frames are written at one steady rate, SRC's, and REF's sound is copied as it is, so after a gap in REF's
   timestamps the picture runs ahead of the sound.
   If it is interrupted, run the same command again: it continues after its last complete segment. A rerun with another
@@ -182,6 +183,19 @@ comfyui-video-denoise --version
   compared window starts in that file. For example, `graded.mov@120 excerpt.mov --frames 60` compares frames 120-179
   of a full-length original with a 60-frame excerpt. A spec that names an existing file, with or without its
   `@FIRST`, is a path, even if the name contains `=`.
+- **File names:** a file whose name ffmpeg and ffprobe would read as an option or a protocol reaches them as that file.
+  A relative name that starts with `-`, such as `-clip.mov`, goes after `--`, which ends the options
+  (`comfyui-video-denoise evaluate --frames 60 -- graded.mov -clip.mov`), or is written `./-clip.mov`; both work, and so
+  do `--out=-review.mp4` and `--out ./-review.mp4`. A name that ffmpeg would read as a protocol, such as `clip:1.mov` or
+  `file:clip.mov`, is the file, folder or link of that name where there is one, so a video that is a folder is reported
+  as `Is a directory`, and one that is a link to a missing file as `No such file or directory`. A video of such a name
+  where there is none is left for ffmpeg to read as the URL or protocol it names: a missing `clip:1.mov` is reported in
+  ffprobe's words for a protocol, such as `Protocol not found`, and `file:clip.mov` is ffmpeg's spelling of the file
+  `clip.mov`. OUT, `--out` and the files `stabilize` keeps next to OUT are written as the local files their names say,
+  `o:1.mp4` and `take#2.mp4` among them, except a name in ffmpeg's `file:` spelling where nothing is named so, which
+  reaches it as written: `file:NAME` writes NAME. `stabilize` refuses an OUT whose path holds a line break together with
+  `#` or `?` (see above), and cannot write an OUT whose name starts with `file:`, also given as `./file:NAME.mp4`: its
+  run fails after RAFT is loaded.
 - **Videos that cannot be read:** a video that ffprobe cannot read (a missing file, a folder, a file that is not a
   video) stops `stabilize`, `evaluate`, `identity` and `review` before they write anything, with a usage error that
   names it and gives ffprobe's reason, such as `No such file or directory`; so does a file without a video stream,
@@ -228,7 +242,7 @@ comfyui-video-denoise --version
 | Module | What |
 |---|---|
 | `comfyui_video_denoise.stabilize` | `stabilize` and `stabilize_iter`: the stabilizer on (N, H, W, 3) float frames in 0..1 |
-| `comfyui_video_denoise.stabilize_video` | `stabilize_video`: whole files, streaming and resumable; `check_working_files`: its check that SRC and REF are apart from the files it keeps next to OUT |
+| `comfyui_video_denoise.stabilize_video` | `stabilize_video`: whole files, streaming and resumable; `check_working_files`: its checks that the list joining OUT's segments can name them and that SRC and REF are apart from the files it keeps next to OUT |
 | `comfyui_video_denoise.raft` | `load_raft`: RAFT-large, with its weights downloaded into the model folder on first use |
 | `comfyui_video_denoise.video` | ffmpeg I/O: `probe`, `read_frames`, `write_prores`, `StreamFrames`, `SegmentWriter`, `retag_bt709` |
 | `comfyui_video_denoise.metrics` | `evaluate` and `report`: the noise and detail metrics; `check_sizes` and `check_region_maps`: input checks |

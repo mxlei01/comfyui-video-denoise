@@ -2356,9 +2356,40 @@ def test_side_by_side_and_grid_refuse_too_few_panels(tmp_path: Path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-def _no_ffmpeg(args: list[str]) -> NoReturn:
+@needs_font
+@pytest.mark.parametrize("layout", ["side_by_side", "ab", "split", "grid"])
+def test_every_layout_reads_and_writes_files_whose_names_ffmpeg_would_misread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """Check that panels in ``-a.mov`` and ``b:1.mov``, into ``-r.mp4`` or ``r:1.mp4``, give the review of the clips.
+
+    The clips are ``a.mov`` and ``b.mov``, under the same captions; whole clips, so the first panel's sound is looked
+    for too. Without ``./``, ffprobe would take ``-a.mov`` for an option, ffmpeg and ffprobe ``b:1.mov`` and
+    ``r:1.mp4`` for the protocols "b" and "r", and ffmpeg ``-r.mp4`` for an option.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    a, b = _flat(Path("a.mov"), 0.2, 64, 48), _flat(Path("b.mov"), 0.7, 64, 48)
+    shutil.copyfile(a.path, Path("-a.mov"))
+    shutil.copyfile(b.path, Path("b:1.mov"))
+    odd_a, odd_b = review.Panel(Path("-a.mov"), a.label), review.Panel(Path("b:1.mov"), b.label)
+
+    def frames(out: Path) -> torch.Tensor:
+        """Return every frame of the review ``out``."""
+        info = probe(out)
+        return read_frames(out, 0, info.frames, info.width, info.height)
+
+    expected = frames(_review(layout, a, b, Path("r.mp4")))
+    for out in (Path("-r.mp4"), Path("r:1.mp4")):
+        assert _review(layout, odd_a, odd_b, out) == out
+        assert torch.equal(frames(out), expected)
+    files = ["a.mov", "b.mov", "-a.mov", "b:1.mov", "r.mp4", "-r.mp4", "r:1.mp4"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(files)
+
+
+def _no_ffmpeg(args: list[str], out: str | os.PathLike) -> NoReturn:
     """Stand in for ``review._ff`` where the review must stop before ffmpeg runs."""
-    raise AssertionError(f"ran ffmpeg to write {args[-1]}")
+    raise AssertionError(f"ran ffmpeg to write {out}")
 
 
 @pytest.mark.parametrize("layout", ["side_by_side", "ab", "split", "grid"])

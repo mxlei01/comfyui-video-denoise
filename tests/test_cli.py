@@ -4,15 +4,16 @@ import inspect
 import json
 import math
 import os
+import shutil
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import numpy as np
 import pytest
 import torch
-from conftest import needs_ffmpeg, needs_font
+from conftest import ZeroFlowRaft, needs_ffmpeg, needs_font
 
 import comfyui_video_denoise.identity as identity_module
 import comfyui_video_denoise.metrics as metrics_module
@@ -22,7 +23,7 @@ from comfyui_video_denoise import __version__, review
 from comfyui_video_denoise.cli import build_parser, main, parse_video
 from comfyui_video_denoise.metrics import METRICS, Source
 from comfyui_video_denoise.nodes import RestoreTemporalStabilize
-from comfyui_video_denoise.video import X265_MAIN10, VideoInfo, probe, write_prores
+from comfyui_video_denoise.video import X265_MAIN10, SegmentWriter, VideoInfo, probe, read_frames, write_prores
 
 
 @pytest.mark.parametrize(
@@ -1512,6 +1513,262 @@ def test_review_command_hands_the_panels_to_each_layout(
     assert [name for name, calls in layouts.items() if calls] == [function]  # that layout and no other
     [arguments] = layouts[function]
     assert arguments == expected
+
+
+def _odd_copies(two_versions: dict[str, Path]) -> None:
+    """Copy the clean version to ``-clip.mov`` and ``clip:1.mov``, and the base to ``-ref.mov`` and ``ref:1.mov``.
+
+    Those are names that ffprobe would take for an option, and ffmpeg and ffprobe for the protocols "clip" and "ref".
+    The copies go into the working folder.
+
+    """
+    for name, source in (("-clip.mov", "clean"), ("clip:1.mov", "clean"), ("-ref.mov", "base"), ("ref:1.mov", "base")):
+        shutil.copyfile(two_versions[source], Path(name))
+
+
+@needs_ffmpeg
+def test_evaluate_reads_videos_whose_names_ffmpeg_would_misread(
+    tmp_path: Path, two_versions: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that evaluate measures ``-clip.mov`` and ``clip:1.mov``, however they are given, as it measures the clip.
+
+    ``-clip.mov`` is given as ``./-clip.mov`` and after ``--``, ``clip:1.mov`` as it is and as ``./clip:1.mov``. Without
+    ``./``, ffprobe would take the first for an option and the second for the protocol "clip", and evaluate would
+    stop with a usage error.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    _odd_copies(two_versions)
+
+    def results(*videos: str, label: str = "new") -> str:
+        """Return evaluate's JSON for ``videos``, with the version's ``label`` as ``new``."""
+        main(["evaluate", "--workers", "1", "--cache", "cache", "--json", "res.json", *videos])
+        res = json.loads(Path("res.json").read_text())
+        relabelled = {
+            k: {"new" if lb == label else lb: v for lb, v in part.items()} for k, part in res.items() if k != "frames"
+        }
+        return json.dumps({**relabelled, "frames": res["frames"]}, sort_keys=True)
+
+    expected = results("base.mov", "new=clean.mov")
+    assert results("base.mov", "new=./-clip.mov") == expected
+    assert results("--", "-ref.mov", "-clip.mov", label="-clip") == expected
+    assert results("ref:1.mov", "new=clip:1.mov") == expected
+    assert results("./ref:1.mov", "./clip:1.mov", label="clip:1") == expected
+
+
+@needs_ffmpeg
+@needs_font
+def test_review_reads_and_writes_videos_whose_names_ffmpeg_would_misread(
+    tmp_path: Path, two_versions: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Check that review reads videos and writes an ``--out`` whose names ffmpeg would misread, as with other names.
+
+    Whole clips, so the reference's sound is looked for too. Each review has the frames of one of the same labels made
+    from the clips under their own names. Without ``./``, ffprobe would take ``-clip.mov`` for an option, ffmpeg
+    and ffprobe ``clip:1.mov`` and ``r:1.mp4`` for the protocols "clip" and "r", and ffmpeg ``-r.mp4`` for an option.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    _odd_copies(two_versions)
+
+    def frames(out: str, *videos: str) -> np.ndarray:
+        """Write the side-by-side review of ``videos`` to ``out``; return its frames."""
+        main(["review", "sbs", f"--out={out}", *videos])
+        assert capsys.readouterr().out == f"{Path(out)}\n"
+        info = probe(out)
+        return read_frames(out, 0, info.frames, info.width, info.height).numpy()
+
+    expected = frames("new.mp4", "REF=base.mov", "NEW=clean.mov")
+    assert np.array_equal(frames("./-r.mp4", "REF=./-ref.mov", "NEW=./-clip.mov"), expected)
+    assert np.array_equal(frames("-r2.mp4", "REF=ref:1.mov", "NEW=clip:1.mov"), expected)
+    assert np.array_equal(frames("r:1.mp4", "REF=./ref:1.mov", "NEW=./clip:1.mov"), expected)
+    expected = frames("dash.mp4", "--", "-ref=base.mov", "-clip=clean.mov")  # labelled as the files' names
+    assert np.array_equal(frames("r:2.mp4", "--", "-ref.mov", "-clip.mov"), expected)
+
+
+@needs_ffmpeg
+def test_stabilize_reads_and_writes_videos_whose_names_ffmpeg_would_misread(
+    tmp_path: Path, two_versions: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Check stabilize with SRC, REF and OUT named ``-NAME`` or ``NAME:1``: the frames of a run with ordinary names.
+
+    stabilize_video runs on the CPU, with RAFT stood in for (a static camera) and torch reporting a CUDA GPU; each run
+    leaves only OUT behind. The checks compare files: an OUT ``./-o.mp4`` that is SRC ``-o.mp4``, and a SRC that is one
+    of the files in OUT's segments folder, are refused. Without ``./``, ffprobe would take ``-clip.mov`` for an
+    option and ffmpeg and ffprobe ``clip:1.mov`` for the protocol "clip", and the first segment of ``-o.mp4`` and
+    ``o:1.mp4`` would fail after RAFT was loaded.
+
+    """
+    monkeypatch.chdir(tmp_path)
+    _odd_copies(two_versions)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    run = stabilize_video_module.stabilize_video
+
+    def on_the_cpu(*args: Any, **kwargs: Any) -> Path:
+        """Run stabilize_video on the CPU with the stand-in for RAFT."""
+        return run(*args, **kwargs, device="cpu", raft=ZeroFlowRaft())
+
+    monkeypatch.setattr(stabilize_video_module, "stabilize_video", on_the_cpu)
+    # this process's torch threads stay as they are for the tests that follow
+    options = ["--cpu-encoder", "--segment", "4", "--radius", "2", "--torch-threads", str(torch.get_num_threads())]
+
+    def frames(*files: str) -> np.ndarray:
+        """Stabilize SRC with REF into OUT, ``files``; return OUT's frames."""
+        main(["stabilize", *options, *files])
+        return read_frames(files[-1], 0, 6, 256, 192).numpy()
+
+    expected = frames("clean.mov", "base.mov", "out.mp4")
+    assert np.array_equal(frames("--", "-clip.mov", "-ref.mov", "-o.mp4"), expected)
+    assert np.array_equal(frames("./-clip.mov", "./-ref.mov", "./-o2.mp4"), expected)
+    assert np.array_equal(frames("clip:1.mov", "ref:1.mov", "o:1.mp4"), expected)
+    assert np.array_equal(frames("./clip:1.mov", "./ref:1.mov", "./o:2.mp4"), expected)
+    made = ["base.mov", "clean.mov", "-clip.mov", "clip:1.mov", "-ref.mov", "ref:1.mov"]
+    outs = ["out.mp4", "-o.mp4", "-o2.mp4", "o:1.mp4", "o:2.mp4"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(made + outs)
+    Path("-w.segments").mkdir()
+    shutil.copyfile("clean.mov", Path("-w.segments/000000-000004.mp4"))
+    refused = {
+        ("-o.mp4", "-ref.mov", "./-o.mp4"): "argument out: ./-o.mp4 is one of the inputs, which it would replace",
+        ("-w.segments/000000-000004.mp4", "-ref.mov", "-w.mp4"): "SRC -w.segments/000000-000004.mp4 is "
+        "-w.segments/000000-000004.mp4, one of the files in -w.segments, where the run keeps the segments of OUT "
+        "-w.mp4: move it out of that folder, or choose another OUT",
+    }
+    capsys.readouterr()
+    for files, message in refused.items():
+        with pytest.raises(SystemExit) as stop:
+            main(["stabilize", *options, "--", *files])
+        assert stop.value.code == 2  # argparse's usage error
+        assert f"comfyui-video-denoise stabilize: error: {message}\n" in capsys.readouterr().err
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([*made, *outs, "-w.segments"])
+
+
+@needs_ffmpeg
+def test_stabilize_refuses_an_out_whose_path_holds_a_line_break_and_hash_or_question_mark(
+    tmp_path: Path, two_versions: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Check that an OUT whose path holds a line break (LF or CR) and ``#`` or ``?`` stops stabilize with a usage error.
+
+    The error is one line, and comes before SRC and REF are read and before RAFT is loaded, with every file as it was.
+    Without the check, a run whose OUT is ``v.mp4``, a line break and ``#.mp4``, beside a 3-frame video ``v.mp4``,
+    would end without an error and with OUT made of ``v.mp4`` once for each of its two segments. An OUT whose path holds
+    only a line break, or only ``?``, gives the frames of an ordinary run. stabilize_video runs on the CPU, with RAFT
+    stood in for (a static camera) and torch reporting a CUDA GPU.
+
+    """
+    monkeypatch.chdir(tmp_path)  # where the two versions are
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    run, read = stabilize_video_module.stabilize_video, video_module.probe
+    runs: list[tuple[Any, ...]] = []
+    probed: list[str | os.PathLike] = []
+
+    def on_the_cpu(*args: Any, **kwargs: Any) -> Path:
+        """Record the run, then run stabilize_video on the CPU with the stand-in for RAFT."""
+        runs.append(args)
+        return run(*args, **kwargs, device="cpu", raft=ZeroFlowRaft())
+
+    def recorded(path: str | os.PathLike) -> VideoInfo:
+        """Record the file the command reads, then read it."""
+        probed.append(path)
+        return read(path)
+
+    monkeypatch.setattr(stabilize_video_module, "stabilize_video", on_the_cpu)
+    monkeypatch.setattr(video_module, "probe", recorded)
+    # this process's torch threads stay as they are for the tests that follow
+    options = ["--cpu-encoder", "--segment", "4", "--radius", "2", "--torch-threads", str(torch.get_num_threads())]
+
+    def frames(out: str) -> np.ndarray:
+        """Stabilize clean.mov with base.mov into ``out``; return OUT's frames."""
+        main(["stabilize", *options, "clean.mov", "base.mov", out])
+        return read_frames(out, 0, 6, 256, 192).numpy()
+
+    expected = frames("out.mp4")
+    pictures = torch.rand(3, 192, 256, 3, generator=torch.Generator().manual_seed(3))
+    with SegmentWriter(tmp_path, 256, 192, "60000/1001", 3, 3, encoder=X265_MAIN10, log=lambda m: None) as w:
+        for t in range(3):
+            w.write(t, pictures[t])
+    Path("000000-000003.mp4").rename("v.mp4")
+    for folder in ("lf\ndir", "h#dir"):
+        Path(folder).mkdir()
+    before = {p: p.read_bytes() if p.is_file() else None for p in tmp_path.rglob("*")}
+    runs.clear()
+    probed.clear()
+    capsys.readouterr()
+    outs = ["v.mp4\n#.mp4", "a#b\nc.mp4", "q?x\ny.mp4", "a#b\rc.mp4", "a\nb#c.mp4", "lf\ndir/o#1.mp4", "h#dir/o\n1.mp4"]
+    for out in outs:
+        with pytest.raises(SystemExit) as stop:
+            main(["stabilize", *options, "clean.mov", "base.mov", out])
+        assert stop.value.code == 2  # argparse's usage error
+        message = (
+            f"OUT {out!r} has both a line break and '#' or '?' in its path, so the list that joins its segments cannot "
+            "name them: choose another OUT"
+        )
+        assert capsys.readouterr().err.endswith(f"\ncomfyui-video-denoise stabilize: error: {message}\n")
+    assert (runs, probed) == ([], [])
+    assert {p: p.read_bytes() if p.is_file() else None for p in tmp_path.rglob("*")} == before
+    for out in ("n\nl.mp4", "q?l.mp4"):
+        assert np.array_equal(frames(out), expected)
+    files = ["base.mov", "clean.mov", "out.mp4", "v.mp4", "lf\ndir", "h#dir", "n\nl.mp4", "q?l.mp4"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(files)
+
+
+@needs_ffmpeg
+def test_evaluate_measures_a_file_named_file_colon_name_as_that_file(
+    tmp_path: Path, two_versions: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that evaluate measures a file literally named ``file:clean.mov``, beside clean.mov, as that file.
+
+    The file is a copy of base.mov. Given as ``file:clean.mov`` and as ``./file:clean.mov``, it gives the results of
+    another copy, and its luma cache holds its own luma. Without ``./``, ffmpeg's file protocol would read clean.mov,
+    whose luma the cache would keep under the other file's entry.
+
+    """
+    monkeypatch.chdir(tmp_path)  # where the two versions are
+    shutil.copyfile("base.mov", "copy.mov")
+    shutil.copyfile("base.mov", "file:clean.mov")
+
+    def results(version: str) -> str:
+        """Return evaluate's JSON for base.mov and ``version``, labelled new."""
+        main(["evaluate", "--workers", "1", "--cache", "cache", "--json", "res.json", "base.mov", f"new={version}"])
+        return Path("res.json").read_text()
+
+    expected = results("copy.mov")
+    assert results("clean.mov") != expected
+    for version in ("file:clean.mov", "./file:clean.mov"):
+        assert results(version) == expected
+    named, copy = (metrics_module.cache_name(Source(Path(name), 0), 6) for name in ("file:clean.mov", "copy.mov"))
+    assert np.array_equal(np.load(Path("cache", named)), np.load(Path("cache", copy)))  # the file's own luma
+
+
+@needs_ffmpeg
+@needs_font
+def test_review_reads_and_writes_files_named_file_colon_name_as_those_files(
+    tmp_path: Path, two_versions: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Check that review reads a file literally named ``file:clean.mov`` and replaces one named ``file:r.mp4``.
+
+    The first is a copy of base.mov, beside clean.mov; the second is there before the review. Given as
+    ``file:clean.mov`` or ``./file:clean.mov``, into ``--out=file:r.mp4``, the review has the frames of the review of
+    another copy, and no file ``r.mp4`` is made. Without ``./``, ffmpeg's file protocol would read clean.mov and write
+    ``r.mp4``.
+
+    """
+    monkeypatch.chdir(tmp_path)  # where the two versions are
+    shutil.copyfile("base.mov", "copy.mov")
+    shutil.copyfile("base.mov", "file:clean.mov")
+
+    def frames(out: str, version: str) -> np.ndarray:
+        """Write the side-by-side review of base.mov and ``version`` to ``out``; return its frames."""
+        main(["review", "sbs", f"--out={out}", "REF=base.mov", f"NEW={version}"])
+        assert capsys.readouterr().out == f"{out}\n"
+        info = probe(out)
+        return read_frames(out, 0, info.frames, info.width, info.height).numpy()
+
+    expected = frames("expected.mp4", "copy.mov")
+    for version in ("file:clean.mov", "./file:clean.mov"):
+        Path("file:r.mp4").write_text("an earlier file\n")
+        assert np.array_equal(frames("file:r.mp4", version), expected)
+    files = ["base.mov", "clean.mov", "copy.mov", "file:clean.mov", "expected.mp4", "file:r.mp4"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(files)
 
 
 @pytest.mark.parametrize(
