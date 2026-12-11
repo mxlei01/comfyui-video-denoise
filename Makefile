@@ -39,8 +39,10 @@ pytest:
 pytest-gpu:
 	$(RUN) pytest --cov
 
+# The package only, as ty and pytest are given their folders: given the checkout, bandit also reads files that git
+# ignores.
 bandit:
-	$(RUN) bandit -r -c pyproject.toml .
+	$(RUN) bandit -r -c pyproject.toml src
 
 # Every gate, without changing any file.
 check: lint format-check ty bandit pytest

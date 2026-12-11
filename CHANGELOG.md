@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+**Quality checks and CI**
+- `make bandit` checks `src`, the package, as ty and pytest are given their folders. Given the whole checkout, bandit also reads the Python files that git ignores (local notes, git worktrees, environments), which ruff skips.
+
 ## 0.1.0 (2026-12-05)
 
 Initial release of the library.
