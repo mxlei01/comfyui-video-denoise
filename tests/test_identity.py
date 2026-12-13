@@ -565,6 +565,8 @@ def test_identity_scores_refuse_a_window_they_cannot_score(tmp_path: Path, monke
     person_only, single, npy = tmp_path / "person.npz", tmp_path / "single.npz", tmp_path / "maps.npy"
     np.savez(person_only, P=np.zeros((5, 12, 16), np.uint8))
     np.savez(single, Hd=np.array(0, np.uint8))
+    empty = tmp_path / "empty.npz"
+    np.savez(empty, Hd=np.zeros((5, 0, 16), np.uint8))
     np.save(npy, np.zeros((5, 12, 16), np.uint8))
     version = {"version": Source(clip)}
     cases: list[tuple[dict[str, Source], dict[str, Any], str]] = [
@@ -580,6 +582,7 @@ def test_identity_scores_refuse_a_window_they_cannot_score(tmp_path: Path, monke
         ),
         (version, {"n": 4, "regions": person_only}, f"{person_only} has no Hd array"),
         (version, {"n": 4, "regions": single}, f"the Hd array in {single} is a single value, with no frame axis"),
+        (version, {"n": 4, "regions": empty}, f"the Hd array in {empty} has shape (5, 0, 16)"),
         (version, {"n": 4, "regions": npy}, f"{npy} is not an .npz file"),
     ]
     for versions, change, message in cases:

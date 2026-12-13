@@ -787,6 +787,12 @@ _MAPS = np.zeros((12, 4, 4), np.uint8)  # a map for each frame of the 12-frame s
         ("identity", {"Hd": np.array(0, np.uint8)}, "the Hd array in maps.npz is a single value"),
         ("evaluate", {"P": np.zeros(12, np.uint8), "Hd": _MAPS}, "the P array in maps.npz has shape (12,), not one"),
         ("identity", {"Hd": np.zeros((12, 4), np.uint8)}, "the Hd array in maps.npz has shape (12, 4), not one"),
+        (
+            "evaluate",
+            {"P": _MAPS, "Hd": np.zeros((12, 0, 4), np.uint8)},
+            "the Hd array in maps.npz has shape (12, 0, 4). Each map needs a positive height and width",
+        ),
+        ("identity", {"Hd": np.zeros((12, 4, 0), np.uint8)}, "the Hd array in maps.npz has shape (12, 4, 0)"),
     ],
     ids=[
         "evaluate-no-P",
@@ -797,6 +803,8 @@ _MAPS = np.zeros((12, 4, 4), np.uint8)  # a map for each frame of the 12-frame s
         "identity-no-frames",
         "evaluate-a-number-per-frame",
         "identity-a-row-per-frame",
+        "evaluate-zero-height",
+        "identity-zero-width",
     ],
 )
 def test_evaluate_and_identity_refuse_a_region_file_without_the_maps(

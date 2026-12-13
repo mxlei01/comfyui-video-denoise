@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+**Fixes**
+- `evaluate` rebuilds cached luma when a video is replaced by a same-size copy with an older timestamp. It ignores caches made by 0.1.0. Both `evaluate` and `identity` reject region maps with zero width or height before decoding.
+- `read_frames`, `read_rgb8` and `decode_luma` read the first video track, matching `probe` and the streaming reader. A failed decoder can no longer publish a luma cache even if enough bytes reached the reader.
+- Frame counts handle MPEG-TS program listings, rotation metadata and packets kept only for decoding a cut between keyframes. `probe` also checks for edits that shorten playback.
+- `stabilize --max-frames` keeps the requested video frames when the reference sound ends early. `stabilize_iter` can use a single streaming reader as both source and reference.
+- The ProRes and segment writers preserve brightness with float16 and bfloat16 input. The segment writer checks frame order across segment boundaries, so a repeated index cannot overwrite a finished segment.
+- The Python review layouts reject an excerpt with fewer than one play. Passing `loops=0` previously started an endless loop in ffmpeg.
+
 **Quality checks and CI**
 - `make bandit` checks `src`, the package, as ty and pytest are given their folders. Given the whole checkout, bandit also reads the Python files that git ignores (local notes, git worktrees, environments), which ruff skips.
 

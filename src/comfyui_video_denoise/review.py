@@ -184,6 +184,8 @@ class _Window:
     """How every panel is cut, retimed and looped."""
 
     def __init__(self, n: int | None, loops: int, fps: str) -> None:
+        if n and loops < 1:  # ffmpeg counts repetitions after the first play and treats -1 as forever
+            raise ValueError(f"loops must be at least 1 for an excerpt, got {loops}")
         self.n, self.loops, self.fps = n, loops, fps
         f = Fraction(fps)
         self.retime = f"settb={f.denominator}/{f.numerator},setpts=N,"
@@ -267,7 +269,7 @@ def side_by_side(
         height: frame height.
         n: an excerpt length in frames (looped ``loops`` times, silent); None for whole clips with the first
             panel's sound, if it has any, which play until the shortest one ends.
-        loops: how often an excerpt plays.
+        loops: how often an excerpt plays (at least 1).
         fps: frame rate of all inputs, e.g. ``"60000/1001"``; None takes the first panel's.
 
     Raises:
@@ -310,7 +312,7 @@ def ab(
         out: the .mp4 to write.
         n: an excerpt length in frames (each looped ``loops`` times, silent); None for whole clips, both with the
             reference's sound, if it has any, each up to the end of its own picture.
-        loops: how often each excerpt plays.
+        loops: how often each excerpt plays (at least 1).
         fps: frame rate of both inputs; None takes the reference's.
 
     Raises:
@@ -365,7 +367,7 @@ def split(
             an even column so that both halves keep an even width.
         n: an excerpt length in frames (looped ``loops`` times, silent); None for whole clips with the
             reference's sound, if it has any.
-        loops: how often an excerpt plays.
+        loops: how often an excerpt plays (at least 1).
         fps: frame rate of both inputs; None takes the reference's.
 
     Raises:
@@ -409,7 +411,7 @@ def grid(
             even numbers, which 4:2:0 video needs), centred, with the frame size read from the first panel.
         n: an excerpt length in frames (looped ``loops`` times, silent); None for whole clips with the first
             panel's sound, if it has any, which play until the shortest one ends.
-        loops: how often an excerpt plays.
+        loops: how often an excerpt plays (at least 1).
         fps: frame rate of all inputs; None takes the first panel's.
 
     Raises:

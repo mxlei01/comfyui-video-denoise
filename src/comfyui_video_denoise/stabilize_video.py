@@ -36,6 +36,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Sequence
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -367,7 +368,8 @@ def stabilize_video(
             the ComfyUI node take 0.25 to 1). Lower is faster and needs less GPU memory; higher follows the motion
             more precisely.
         segment: frames per resumable segment.
-        max_frames: process only the first N frames (a test); the audio is cut to match. 0 processes every frame.
+        max_frames: process only the first N frames and cut longer audio to match at an audio packet boundary.
+            0 processes every frame and keeps the whole audio stream.
         device: where the maths runs.
         raft: an already loaded RAFT model (loaded from the model folder when None).
         torch_threads: torch's CPU threads, set with ``torch.set_num_threads`` for the whole process. The heavy work
@@ -457,6 +459,8 @@ def stabilize_video(
             "0",
             "-i",
             _ffmpeg_name(lst),
+            # Limit only REF. With -shortest a short audio track also cuts frames from the joined video.
+            *(["-t", f"{float(n / Fraction(info.fps)):.6f}"] if max_frames else []),
             "-i",
             _ffmpeg_name(ref),
             "-map",
@@ -464,7 +468,6 @@ def stabilize_video(
             "-map",
             "1:a?",
             "-dn",
-            *(["-shortest"] if max_frames else []),
             "-c",
             "copy",
             "-tag:v",

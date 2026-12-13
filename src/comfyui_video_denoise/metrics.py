@@ -128,7 +128,7 @@ def _map_count(regions: str | os.PathLike, key: str) -> int:
         OSError: if ``regions`` cannot be read, as when it does not exist.
         ValueError: naming the file, and the array where it is the one at fault, if ``regions`` is not an ``.npz``
             file, has no array ``key``, or that array is not a NumPy array of numbers with one map (a height and a
-            width) for each frame.
+            width, both positive) for each frame.
 
     """
     try:
@@ -148,6 +148,8 @@ def _map_count(regions: str | os.PathLike, key: str) -> int:
         raise ValueError(f"the {key} array in {regions} is a single value, with no frame axis")
     if len(shape) != _MAP_AXES:
         raise ValueError(f"the {key} array in {regions} has shape {shape}, not one map (height, width) per frame")
+    if min(shape[1:]) < 1:
+        raise ValueError(f"the {key} array in {regions} has shape {shape}. Each map needs a positive height and width")
     if dtype.kind not in "biuf":  # booleans, integers and floating-point numbers
         raise ValueError(f"the {key} array in {regions} holds {dtype}, not numbers")
     return shape[0]
@@ -312,18 +314,20 @@ def _work(t: int) -> dict:
 
 
 # The number of the luma caches' format, a part of their names: raised whenever what a cache holds changes.
-_CACHE_FORMAT = 1
+_CACHE_FORMAT = 2  # decode the first video stream even when ffmpeg would choose another
 
 
 def cache_name(source: Source, n: int) -> str:
     """Return the file name of a source's luma cache.
 
-    The name changes with the path, the window, the file size and the number of the cache format, which is raised
-    when what a cache holds changes, so that a cache of another format is never read.
+    Include the file's identity, size and modification time as well as the path, window and format. The change
+    time can move when a file manager adds metadata, even during a decode. Check it when reusing the file
+    (see :func:`~comfyui_video_denoise.video.decode_luma`) so that the cache name stays stable.
 
     """
     p = Path(source.path).resolve()
-    key = f"{_CACHE_FORMAT}|{p}|{source.first}|{n}|{p.stat().st_size}"
+    stat = p.stat()
+    key = f"{_CACHE_FORMAT}|{p}|{source.first}|{n}|{stat.st_dev}|{stat.st_ino}|{stat.st_size}|{stat.st_mtime_ns}"
     return f"{p.stem[:40]}-{hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()[:12]}.y.npy"
 
 
