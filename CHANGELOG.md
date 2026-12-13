@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.1 (2026-12-13)
+
 **Fixes**
 - `evaluate` rebuilds cached luma when a video is replaced by a same-size copy with an older timestamp. It ignores caches made by 0.1.0. Both `evaluate` and `identity` reject region maps with zero width or height before decoding.
 - `read_frames`, `read_rgb8` and `decode_luma` read the first video track, matching `probe` and the streaming reader. A failed decoder can no longer publish a luma cache even if enough bytes reached the reader.
