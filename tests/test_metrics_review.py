@@ -165,15 +165,41 @@ def test_cache_name_changes_with_the_window_and_the_file(tmp_path: Path, monkeyp
 
     """
     clip = tmp_path / "clip.mov"
-    clip.write_bytes(b"0" * 10)  # the name depends on the path and the file size, not on the video in it
+    clip.write_bytes(b"0" * 10)  # the cache name needs only file metadata
     names = {cache_name(Source(clip), 6), cache_name(Source(clip, 2), 6), cache_name(Source(clip), 4)}
     assert len(names) == 3
     assert cache_name(Source(clip, 2), 6) in names  # the same window again finds its cache
     with monkeypatch.context() as m:
         m.setattr(metrics, "_CACHE_FORMAT", metrics._CACHE_FORMAT + 1)
         assert cache_name(Source(clip), 6) not in names
+    replacement = tmp_path / "replacement.mov"
+    replacement.write_bytes(b"1" * 10)
+    shutil.copystat(clip, replacement)  # same size and modification time, different file
+    replacement.replace(clip)
+    assert cache_name(Source(clip), 6) not in names
+    names.add(cache_name(Source(clip), 6))
     clip.write_bytes(b"0" * 11)
     assert cache_name(Source(clip), 6) not in names
+
+
+def test_evaluate_redecodes_a_same_size_copy_with_an_old_timestamp(tmp_path: Path) -> None:
+    """Check that copying a video over another of the same size and modification time invalidates the old luma."""
+    base, version = tmp_path / "base.avi", tmp_path / "version.avi"
+    for path, colour in ((base, "black"), (version, "white")):
+        video = ["-f", "lavfi", "-i", f"color=c={colour}:s=128x96:r=25", "-frames:v", "4"]
+        subprocess.run(["ffmpeg", "-v", "error", *video, "-c:v", "rawvideo", str(path)], check=True)
+    shutil.copystat(base, version)
+    assert base.stat().st_size == version.stat().st_size
+    sources = {"base": Source(base), "version": Source(version)}
+
+    def drift() -> float:
+        """Measure the version against the base using the same cache directory on both runs."""
+        res = evaluate(sources, n=4, width=128, height=96, cache_dir=tmp_path / "cache", workers=1)
+        return res["summary"]["version"]["all"]["drift"]
+
+    assert drift() > 200
+    shutil.copy2(base, version)  # keep the original timestamp, older than the cache
+    assert drift() == 0
 
 
 def test_evaluate_leaves_unread_a_cache_of_another_format(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -402,6 +428,8 @@ def test_evaluate_refuses_a_window_it_cannot_measure(tmp_path: Path, monkeypatch
     head_only, single, npy = tmp_path / "head.npz", tmp_path / "single.npz", tmp_path / "maps.npy"
     np.savez(head_only, Hd=np.zeros((6, 12, 16), np.uint8))  # as made for identity, which reads only Hd
     np.savez(single, P=np.array(0, np.uint8), Hd=np.zeros((6, 12, 16), np.uint8))
+    empty = tmp_path / "empty.npz"
+    np.savez(empty, P=np.zeros((6, 12, 0), np.uint8), Hd=np.zeros((6, 12, 16), np.uint8))
     np.save(npy, np.zeros((6, 12, 16), np.uint8))
     short_head, flat, objects = tmp_path / "short_head.npz", tmp_path / "flat.npz", tmp_path / "objects.npz"
     np.savez(short_head, P=np.zeros((6, 12, 16), np.uint8), Hd=np.zeros((5, 12, 16), np.uint8))
@@ -436,6 +464,7 @@ def test_evaluate_refuses_a_window_it_cannot_measure(tmp_path: Path, monkeypatch
         ),
         (Source(clip), {"n": 4, "regions": head_only}, f"{head_only} has no P array"),
         (Source(clip), {"n": 4, "regions": single}, f"the P array in {single} is a single value, with no frame axis"),
+        (Source(clip), {"n": 4, "regions": empty}, f"the P array in {empty} has shape (6, 12, 0)"),
         (Source(clip), {"n": 4, "regions": npy}, f"{npy} is not an .npz file"),
         # the head maps are the short array here, and the first array is long enough
         (
@@ -2337,6 +2366,23 @@ def test_whole_clip_review_keeps_the_sound_whole_when_a_frame_count_is_unknown(
     out = _review(layout, ref, ramp, tmp_path / "review.mp4")
     [audio] = ffprobe_streams(out, "duration", select="a")
     assert float(audio["duration"]) == pytest.approx(heard, abs=1e-6)
+
+
+@pytest.mark.parametrize("loops", [0, -1])
+def test_review_refuses_nonpositive_excerpt_plays(tmp_path: Path, loops: int) -> None:
+    """Refuse zero plays before starting ffmpeg, where a repeat count of -1 would loop forever."""
+    panel = review.Panel(tmp_path / "missing.mov", "REF")
+    out = tmp_path / "out.mp4"
+    reason = f"loops must be at least 1 for an excerpt, got {loops}"
+    with pytest.raises(ValueError, match=reason):
+        review.side_by_side([panel, panel], out, width=64, height=48, n=2, loops=loops, fps="25")
+    with pytest.raises(ValueError, match=reason):
+        review.ab(panel, panel, out, n=2, loops=loops, fps="25")
+    with pytest.raises(ValueError, match=reason):
+        review.split(panel, panel, out, width=64, height=48, n=2, loops=loops, fps="25")
+    with pytest.raises(ValueError, match=reason):
+        review.grid([panel], out, crop=(32, 24, 16, 12), n=2, loops=loops, fps="25")
+    assert not out.exists()
 
 
 def test_side_by_side_and_grid_refuse_too_few_panels(tmp_path: Path) -> None:

@@ -26,9 +26,10 @@ import secrets
 import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 
@@ -99,11 +100,32 @@ class VideoInfo:
     fps: str  # as ffprobe reports it, e.g. "60000/1001"
 
 
+def _reported_frames(stream: dict[str, Any]) -> int | None:
+    """Return the container's count if it agrees with the stream's timing, else request a packet count.
+
+    An edit can end playback early while leaving the original sample count in the container. Use the duration
+    and average rate only to detect a discrepancy, never to guess how many frames to read.
+
+    """
+    if not stream.get("nb_frames", "").isdigit():
+        return None
+    frames = int(stream["nb_frames"])
+    rate = stream.get("avg_frame_rate", "0/0")
+    if "duration_ts" in stream and rate != "0/0":
+        duration = int(stream["duration_ts"]) * Fraction(stream["time_base"])
+        if round(duration * Fraction(rate)) != frames:
+            return None
+    return frames
+
+
 def probe(path: str | os.PathLike) -> VideoInfo:
-    """Read the first video stream's size, frame count (from the container) and frame rate.
+    """Read the first video stream's size, frame count and frame rate.
 
     The size is the one ffmpeg decodes to: width and height are swapped for a stream rotated by 90 or 270 degrees,
     as ffmpeg turns its frames upright.
+
+    Count packets if the container's count is missing, disagrees with the timing or includes preroll. A cut
+    copied from between keyframes can keep earlier packets for decoding without displaying their frames.
 
     Raises:
         ValueError: "ffprobe cannot read <path>: <reason>", with ffprobe's reason (such as "No such file or
@@ -119,8 +141,11 @@ def probe(path: str | os.PathLike) -> VideoInfo:
             "error",
             "-select_streams",
             "v:0",
+            "-read_intervals",
+            "%+#1",
             "-show_entries",
-            "stream=width,height,nb_frames,r_frame_rate:stream_side_data=rotation",
+            "stream=width,height,nb_frames,r_frame_rate,avg_frame_rate,time_base,duration_ts"
+            ":stream_side_data=rotation:packet=flags",
             "-of",
             "json",
             name,
@@ -132,11 +157,15 @@ def probe(path: str | os.PathLike) -> VideoInfo:
     if r.returncode:  # ffprobe's last line gives the reason, after the name it was given
         last = (r.stderr.strip().splitlines() or [f"ffprobe exited with status {r.returncode}"])[-1]
         raise ValueError(f"ffprobe cannot read {path}: {last.removeprefix(f'{name}: ')}")
-    streams = json.loads(r.stdout).get("streams", [])
+    data = json.loads(r.stdout)
+    streams = data.get("streams", [])
     if not streams:
         raise ValueError(f"{path} has no video stream")
     s = streams[0]
-    frames = int(s["nb_frames"]) if s.get("nb_frames", "N/A").isdigit() else count_frames(path)
+    preroll = any("D" in packet["flags"] for packet in data.get("packets", []))
+    frames = None if preroll else _reported_frames(s)
+    if frames is None:
+        frames = count_frames(path)
     width, height = int(s["width"]), int(s["height"])
     if any(round(d.get("rotation", 0)) % 180 == 90 for d in s.get("side_data_list", [])):
         width, height = height, width
@@ -144,29 +173,19 @@ def probe(path: str | os.PathLike) -> VideoInfo:
 
 
 def count_frames(path: str | os.PathLike) -> int:
-    """Count the video packets in a file (-1 if ffprobe cannot read it). Exact for intra and inter codecs alike."""
-    r = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-count_packets",
-            "-show_entries",
-            "stream=nb_read_packets",
-            "-of",
-            "csv=p=0",
-            _ffmpeg_name(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    try:
-        return int(r.stdout.strip())
-    except ValueError:
-        return -1
+    """Count packets for display in the first video stream, or return -1 if ffprobe cannot count them.
+
+    Read only packet flags, so a transport stream's program listing and rotation side data cannot add fields or
+    duplicate a count. This also excludes packets marked for discard (D) without decoding a whole video just to
+    verify a join. Stream the flags to keep memory use independent of the file's length.
+
+    """
+    entries = ["-show_entries", "packet=flags:packet_side_data=", "-of", "default=nw=1:nk=1"]
+    args = ["ffprobe", "-v", "error", "-select_streams", "v:0", *entries, _ffmpeg_name(path)]
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        assert process.stdout is not None
+        frames = sum(1 for flags in process.stdout if b"D" not in flags)
+    return frames if not process.returncode and frames else -1
 
 
 def ffmpeg_has(kind: str, name: str) -> bool:
@@ -276,7 +295,7 @@ def read_frames(path: str | os.PathLike, first: int, n: int, width: int, height:
     vf = f"trim=start_frame={first}:end_frame={first + n},setpts=PTS-STARTPTS"
     output = ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-"]
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", _ffmpeg_name(path), "-vf", vf, *output],
+        ["ffmpeg", "-v", "error", "-i", _ffmpeg_name(path), "-map", "0:v:0", "-vf", vf, *output],
         capture_output=True,
         check=True,
     ).stdout
@@ -355,6 +374,8 @@ def read_rgb8(path: str | os.PathLike, frames: Sequence[int], width: int, height
                 "error",
                 "-i",
                 _ffmpeg_name(path),
+                "-map",
+                "0:v:0",
                 "-vf",
                 f"select='{'+'.join(chunk)}'",
                 "-fps_mode",
@@ -375,6 +396,18 @@ def read_rgb8(path: str | os.PathLike, frames: Sequence[int], width: int, height
     if len(a) != len(frames):
         raise RuntimeError(f"{path}: got {len(a)} of the {len(frames)} listed frames")
     return a
+
+
+def _encoder_frame(frame: torch.Tensor) -> torch.Tensor:
+    """Take a detached frame to the CPU, promoting half precision before scaling it to 16-bit RGB.
+
+    65535 overflows float16 and rounds to 65536 in bfloat16, which would wrap white to black in uint16.
+
+    """
+    import torch
+
+    frame = frame.detach().cpu()
+    return frame.float() if frame.dtype in (torch.float16, torch.bfloat16) else frame
 
 
 def write_prores(frames: torch.Tensor, path: str | os.PathLike, fps: str) -> None:
@@ -424,7 +457,7 @@ def write_prores(frames: torch.Tensor, path: str | os.PathLike, fps: str) -> Non
     broken = False
     try:
         for i in range(n):
-            x = (frames[i].detach().cpu().clamp(0, 1) * 65535.0 + 0.5).to(torch.int32).numpy()
+            x = (_encoder_frame(frames[i]).clamp(0, 1) * 65535.0 + 0.5).to(torch.int32).numpy()
             p.stdin.write(x.astype(np.uint16).tobytes())
         p.stdin.close()
     except BrokenPipeError:  # ffmpeg exited before it took every frame
@@ -523,7 +556,8 @@ def _holds_luma(out: str, n: int, height: int, width: int) -> bool:
 def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, height: int, first: int, n: int) -> None:
     """Cache the luma of frames ``first .. first+n-1`` as 10-bit values in a .npy file, shape (n, H, W) uint16.
 
-    Skipped when ``out`` exists, is newer than ``path`` and holds an array of that shape and type; any other file
+    Skipped when ``out`` is at least as new as the modification and change times of ``path`` and holds an array
+    of that shape and type. A copy can preserve the modification time but updates the change time. Any other file
     there (of another shape or type, cut short, or no array at all) is decoded again. Each decode writes a temporary
     file of its own in the folder of ``out`` (``<out>.<pid>.<random>.tmp.npy``) and then moves it into place, so an
     interrupted decode never leaves a short cache behind and decodes of the same cache at the same time do not write
@@ -532,8 +566,10 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
     """
     out = str(out)
     _remove_orphans(out)
-    if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(path) and _holds_luma(out, n, height, width):
-        return
+    if os.path.exists(out):
+        src = os.stat(path)
+        if os.stat(out).st_mtime_ns >= max(src.st_mtime_ns, src.st_ctime_ns) and _holds_luma(out, n, height, width):
+            return
     if os.path.dirname(out):
         os.makedirs(os.path.dirname(out), exist_ok=True)
     # one yuv422p10le frame: the luma plane, then two chroma planes of half the width, rounded up for an odd width
@@ -550,6 +586,8 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
                 "error",
                 "-i",
                 _ffmpeg_name(path),
+                "-map",
+                "0:v:0",
                 *vf,
                 "-fps_mode",
                 "passthrough",
@@ -573,11 +611,13 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
             arr[got] = np.frombuffer(b, np.uint16)[: width * height].reshape(height, width)
             got += 1
         p.stdout.close()
-        p.wait()
+        status = p.wait()
         arr.flush()
         del arr
         if got != n:
             raise RuntimeError(f"{path}: decoded {got} frames from {first}, expected {n}")
+        if status:
+            raise RuntimeError(f"ffmpeg failed decoding luma from {path}")
         os.replace(tmp, out)
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -698,11 +738,12 @@ class SegmentWriter:
         self.dir, self.width, self.height, self.fps, self.n, self.len = seg_dir, width, height, fps, n, seg_len
         self.encoder, self.log = list(encoder), log
         self.enc: subprocess.Popen | None = None
-        self.a = self.b = self.next = 0
+        self.a = self.b = 0
+        self.next: int | None = None  # a resumed run can start anywhere in the video
         self.tmp = seg_dir / "unused"
 
     def _open(self, t: int) -> None:
-        self.a, self.b, self.next = t, min(t + self.len, self.n), t
+        self.a, self.b = t, min(t + self.len, self.n)
         self.tmp = self.dir / f"{self.a:06d}-{self.b:06d}.partial.mp4"
         self.enc = subprocess.Popen(
             [
@@ -734,27 +775,31 @@ class SegmentWriter:
     def write(self, t: int, frame: torch.Tensor) -> None:
         """Encode frame ``t`` ((H, W, 3) float in 0..1). Frames must arrive in order.
 
+        The first frame may be any frame from 0 through ``n - 1`` to resume a run. Subsequent frames must be
+        consecutive across segment boundaries. After :meth:`abort`, restart at the dropped segment's first frame.
         Values outside 0..1 are clamped to it, as :func:`write_prores` does. The frame may be on any device, and may
         require grad: it is detached and taken to the CPU first.
 
         Raises:
             ValueError: "frame <t> holds values that are not finite (NaN or infinite)", if it does. Nothing of the frame
                 is encoded, so its segment is never finished; leaving the ``with`` block drops it.
-            RuntimeError: if ``t`` is not the next frame, if the encoder fails ("encoder failed on <segment file>",
-                also when it exits before it has taken every frame; leaving the ``with`` block drops the segment), or
-                if a finished segment does not have its frames.
+            RuntimeError: if ``t`` is outside the video or out of order, if a finished segment has the wrong frame
+                count, or if the encoder fails ("encoder failed on <segment file>"). Leaving the ``with`` block drops
+                the unfinished segment, even if the encoder exited before taking every frame.
 
         """
-        x = frame.detach().cpu().numpy()
+        if not 0 <= t < self.n:
+            raise RuntimeError(f"frame {t} is outside a video of {self.n} frames")
+        if self.next is not None and t != self.next:
+            raise RuntimeError(f"segment writer expected frame {self.next}, got {t}")
+        x = _encoder_frame(frame).numpy()
         if not np.isfinite(x).all():
             raise ValueError(f"frame {t} holds values that are not finite (NaN or infinite)")
         if self.enc is None:
             self._open(t)
         assert self.enc is not None
         assert self.enc.stdin is not None
-        if t != self.next:
-            raise RuntimeError(f"segment writer expected frame {self.next}, got {t}")
-        last = self.next + 1 == self.b
+        last = t + 1 == self.b
         try:
             self.enc.stdin.write((np.clip(x, 0, 1) * 65535.0 + 0.5).astype(np.uint16).tobytes())
             if last:
@@ -764,7 +809,7 @@ class SegmentWriter:
                 self.enc.stdin.close()
             self.enc.wait()
             raise RuntimeError(f"encoder failed on {self.tmp}") from None
-        self.next += 1
+        self.next = t + 1
         if last:
             if self.enc.wait():
                 raise RuntimeError(f"encoder failed on {self.tmp}")
@@ -772,8 +817,8 @@ class SegmentWriter:
             if got != self.b - self.a:
                 raise RuntimeError(f"{self.tmp}: {got} frames, expected {self.b - self.a}")
             os.replace(self.tmp, self.dir / f"{self.a:06d}-{self.b:06d}.mp4")
-            self.log(f"  segment {self.a}-{self.b} saved")
             self.enc = None
+            self.log(f"  segment {self.a}-{self.b} saved")
 
     @property
     def busy(self) -> bool:
@@ -791,6 +836,7 @@ class SegmentWriter:
                 self.enc.stdin.close()
         self.tmp.unlink(missing_ok=True)
         self.enc = None
+        self.next = self.a
 
     def __enter__(self) -> Self:
         """Return the writer; an unfinished segment is dropped when the ``with`` block ends."""

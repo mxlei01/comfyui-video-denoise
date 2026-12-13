@@ -196,7 +196,7 @@ def stabilize_iter(
         raise ValueError(f"reference {tuple(reference.shape)} must match source {tuple(source.shape)}")
     check_flow_scale(flow_scale)
     src = FrameWindow(source, device)
-    ref = FrameWindow(reference, device)
+    ref = src if reference is source else FrameWindow(reference, device)
     h, w = max(8, round(h_full * flow_scale)), max(8, round(w_full * flow_scale))
     small_cache: dict[int, torch.Tensor] = {}
     yb_cache: dict[int, torch.Tensor] = {}

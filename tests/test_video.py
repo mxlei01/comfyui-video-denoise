@@ -85,6 +85,58 @@ def test_probe_counts_the_frames_of_a_file_without_a_frame_count(
     assert (info.width, info.height, info.frames) == (64, 48, 20)
 
 
+def test_count_frames_ignores_the_program_listing_in_a_transport_stream(tmp_path: Path) -> None:
+    """Count the frames once although ffprobe lists the video both in its program and as a stream."""
+    clip = tmp_path / "clip.ts"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=2"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "mpeg2video", str(clip)], check=True)
+    assert count_frames(clip) == probe(clip).frames == 50
+
+
+def test_probe_omits_preroll_of_a_cut_between_keyframes(tmp_path: Path) -> None:
+    """Check a stream copy whose first second is kept for decoding but never shown."""
+    original, cut = tmp_path / "original.mp4", tmp_path / "cut.mp4"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4"]
+    encode = ["-c:v", "libx264", "-g", "50", "-sc_threshold", "0"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(original)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-ss", "1", "-i", str(original), "-c", "copy", str(cut)], check=True)
+    assert count_frames(cut) == probe(cut).frames == 75
+    assert torch.equal(read_frames(cut, 0, 75, 128, 96), read_frames(original, 25, 75, 128, 96))
+
+
+def test_probe_counts_only_displayed_frames_when_an_edit_ends_early(tmp_path: Path) -> None:
+    """Check a one-second edit that starts at the first keyframe and keeps four seconds of samples."""
+    clip = tmp_path / "edit.mp4"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4"]
+    encode = ["-c:v", "libx264", "-use_editlist", "1", "-movie_timescale", "1000"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(clip)], check=True)
+    data = bytearray(clip.read_bytes())
+    # First segment duration after the version/flags and entry count in the version 0 edit list.
+    start = data.index(b"elst") + 12
+    assert int.from_bytes(data[start : start + 4]) == 4000
+    data[start : start + 4] = (1000).to_bytes(4)
+    clip.write_bytes(data)
+    assert count_frames(clip) == probe(clip).frames == 25
+
+
+def test_readers_follow_the_probed_track_when_another_is_default(tmp_path: Path) -> None:
+    """Read the black first track everywhere, even though ffmpeg would select the default white track."""
+    clip, cache = tmp_path / "tracks.mp4", tmp_path / "luma.npy"
+    black = ["-f", "lavfi", "-i", "color=black:size=128x96:rate=4:duration=1"]
+    white = ["-f", "lavfi", "-i", "color=white:size=128x96:rate=4:duration=1"]
+    tracks = ["-map", "0:v", "-map", "1:v", "-disposition:v:0", "0", "-disposition:v:1", "default"]
+    subprocess.run(["ffmpeg", "-v", "error", *black, *white, *tracks, "-c:v", "libx264", str(clip)], check=True)
+    info = probe(clip)
+    w, h = info.width, info.height
+    with StreamFrames(clip, 1, w, h) as stream:
+        frame = stream[0]
+    assert frame.max() < 0.01
+    assert torch.equal(read_frames(clip, 1, 1, w, h)[0], frame)
+    assert read_rgb8(clip, [1, 3], w, h).max() < 3
+    decode_luma(clip, cache, w, h, 1, 2)
+    assert np.all(np.load(cache) == 64)  # limited-range black in ten bits
+
+
 @pytest.mark.parametrize(("degrees", "turns"), [(90, 1), (-90, 3), (180, 2)])
 def test_probe_gives_the_size_a_rotated_video_is_decoded_at(
     tmp_path: Path, clip: tuple[Path, torch.Tensor], degrees: int, turns: int
@@ -96,6 +148,7 @@ def test_probe_gives_the_size_a_rotated_video_is_decoded_at(
     subprocess.run(command, check=True)
     upright = torch.rot90(read_frames(path, 0, 2, 64, 48), turns, dims=(1, 2))  # what a viewer shows
     info = probe(rotated)
+    assert count_frames(rotated) == info.frames == 20
     assert (info.width, info.height) == (upright.shape[2], upright.shape[1])
     assert torch.equal(read_frames(rotated, 0, 2, info.width, info.height), upright)
 
@@ -853,6 +906,32 @@ def test_segment_writer_keeps_only_complete_segments(tmp_path: Path, clip: tuple
     assert sorted(p.name for p in tmp_path.glob("*.mp4")) == ["000000-000004.mp4"]
 
 
+def test_segment_writer_checks_frame_order_between_segments_and_after_abort(tmp_path: Path) -> None:
+    """Check that a resumed writer takes consecutive frames and retries a dropped segment from its start."""
+    frame = _bars(1)[0]
+    with SegmentWriter(tmp_path, 64, 48, "25/1", 7, 2, encoder=X265_MAIN10, log=lambda m: None) as w:
+        for t in (-1, 7):
+            with pytest.raises(RuntimeError, match=f"frame {t} is outside"):
+                w.write(t, frame)
+            assert not w.busy
+        w.write(3, frame)  # resume at any frame, even when the segment length changed
+        w.write(4, frame)
+        for t in (3, 6):  # neither overwrite the completed segment nor leave a gap
+            with pytest.raises(RuntimeError, match="expected frame 5"):
+                w.write(t, frame)
+            assert not w.busy
+        w.write(5, frame)
+        w.abort()
+        with pytest.raises(RuntimeError, match="expected frame 5"):
+            w.write(6, frame)
+        w.write(5, frame)
+        w.write(6, frame)
+        with pytest.raises(RuntimeError, match="frame 7 is outside"):
+            w.write(7, frame)
+        assert not w.busy
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["000003-000005.mp4", "000005-000007.mp4"]
+
+
 def test_segment_writer_keeps_levels_colours_and_frame_rate(tmp_path: Path) -> None:
     """Check a segment's frame rate and Rec.709 tags (per frame and in the container), and its greys and colours.
 
@@ -873,7 +952,7 @@ def test_segment_writer_keeps_levels_colours_and_frame_rate(tmp_path: Path) -> N
 
 @pytest.fixture
 def encoder_input(monkeypatch: pytest.MonkeyPatch) -> list[bytearray]:
-    """Replace the segment encoder with a stand-in that encodes nothing; return the bytes each one started was sent."""
+    """Replace the encoders with stand-ins that encode nothing; return the bytes each one started was sent."""
     sent: list[bytearray] = []
 
     class Pipe:
@@ -892,7 +971,7 @@ def encoder_input(monkeypatch: pytest.MonkeyPatch) -> list[bytearray]:
             """Do nothing: what was written stays readable."""
 
     class Encoder:
-        """Stands in for the ffmpeg process of a segment."""
+        """Stands in for the ffmpeg process of a segment or ProRes file."""
 
         def __init__(self, args: list[str], stdin: int) -> None:
             self.stdin = Pipe()
@@ -906,6 +985,23 @@ def encoder_input(monkeypatch: pytest.MonkeyPatch) -> list[bytearray]:
 
     monkeypatch.setattr(subprocess, "Popen", Encoder)
     return sent
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_writers_scale_frames_to_16_bits_without_losing_precision(
+    tmp_path: Path, encoder_input: list[bytearray], dtype: torch.dtype
+) -> None:
+    """Check both writers on half precision through double, including white and a rounding boundary at 0.5."""
+    levels = torch.tensor([0.0, 0.25, 0.5 - 1e-10, 0.75, 1.0], dtype=dtype)
+    frames = levels.view(-1, 1, 1, 1).expand(-1, 2, 2, 3)
+    write_prores(frames, tmp_path / "greys.mov", "25/1")
+    with SegmentWriter(tmp_path, 2, 2, "25/1", 10, 10) as w:
+        for t, frame in enumerate(frames):
+            w.write(t, frame)
+    # Only double precision can distinguish 0.5 - 1e-10 from 0.5, which rounds up to 32768.
+    grey = 32767 if dtype == torch.float64 else 32768
+    expected = np.repeat(np.array([0, 16384, grey, 49151, 65535], np.uint16), 2 * 2 * 3).tobytes()
+    assert encoder_input == [expected, expected]
 
 
 def test_segment_writer_sends_frames_within_0_to_1_to_the_encoder_unchanged(
@@ -1978,6 +2074,24 @@ def test_decode_luma_of_one_cache_twice_at_the_same_time(
     assert second
     assert np.array_equal(np.load(out), np.load(tmp_path / "alone.npy"))
     assert [p.name for p in out.parent.iterdir()] == ["y.npy"]
+
+
+def test_decode_luma_does_not_cache_output_from_a_failed_decoder(
+    tmp_path: Path, clip: tuple[Path, torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a decoder failure even if the pipe delivered enough bytes for the requested frames."""
+    path, _ = clip
+    wait = subprocess.Popen.wait
+
+    def fail_after_output(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        """Wait for the real decoder, then report failure."""
+        wait(process, timeout=timeout)
+        return 1
+
+    monkeypatch.setattr(subprocess.Popen, "wait", fail_after_output)
+    with pytest.raises(RuntimeError, match="ffmpeg failed decoding luma"):
+        decode_luma(path, tmp_path / "cache" / "y.npy", 64, 48, 0, 4)
+    assert list((tmp_path / "cache").iterdir()) == []
 
 
 def test_decode_luma_that_fails_leaves_no_temporary_file(

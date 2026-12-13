@@ -153,7 +153,8 @@ comfyui-video-denoise --version
   is `graded.mp4`, and so is `file:graded.mp4`, ffmpeg's spelling of it where nothing is named so), and SRC and REF must
   have one frame size and length; otherwise the command stops with a usage error before it reads a frame.
   The frames are written at one steady rate, SRC's, and REF's sound is copied as it is, so after a gap in REF's
-  timestamps the picture runs ahead of the sound.
+  timestamps the picture runs ahead of the sound. With `--max-frames N` above zero, longer sound is cut at an audio
+  packet boundary near the end of the picture. Shorter sound leaves the remaining frames silent.
   If it is interrupted, run the same command again: it continues after its last complete segment. A rerun with another
   `--radius`, `--sigma`, `--flow-scale`, `--max-frames` or encoder, or after SRC or REF has changed, stops with an
   error that names the setting (`frames` for `--max-frames`) or the file, as its frames would not match the finished
@@ -183,6 +184,10 @@ comfyui-video-denoise --version
   compared window starts in that file. For example, `graded.mov@120 excerpt.mov --frames 60` compares frames 120-179
   of a full-length original with a 60-frame excerpt. A spec that names an existing file, with or without its
   `@FIRST`, is a path, even if the name contains `=`.
+- **Video tracks and frame counts.** The commands use the first video track even when another track is marked as
+  the default. Frame numbers start at zero in display order. When the container gives no count, the first packet
+  is marked for discard, or the timing disagrees with the count, ffprobe reads the packet flags through to the
+  end of the file. This excludes frames kept only for decoding a cut that starts between keyframes.
 - **File names:** a file whose name ffmpeg and ffprobe would read as an option or a protocol reaches them as that file.
   A relative name that starts with `-`, such as `-clip.mov`, goes after `--`, which ends the options
   (`comfyui-video-denoise evaluate --frames 60 -- graded.mov -clip.mov`), or is written `./-clip.mov`; both work, and so
@@ -213,7 +218,11 @@ comfyui-video-denoise --version
   that is missing, is not an `.npz` file or lacks an array or a map the window needs, a `--json` file that could not
   be written (its folder is missing or read-only, or the name is a folder's or a read-only file's) or that is one of
   the videos or the `--regions` file under any spelling, or an option value out of range stops the command before it
-  decodes anything, with a usage error that names the video, the file or the option.
+  decodes anything, with a usage error that names the video, the file or the option. Every region map needs a
+  positive height and width.
+- **Decode cache.** `evaluate` uses a separate cache for each file and frame window. It checks file identity,
+  size, modification time and change time so copying an older video over a file can invalidate its cached frames.
+  The first run after upgrading from 0.1.0 rebuilds the requested windows. Old cache files stay on disk.
 - **Measuring processes in `evaluate`:** `--workers N` sets them. The default is a quarter of the CPUs the command
   may use (all of them, or the ones `taskset` allows), at most 48. If they cannot start, as when the arrays in the
   `--regions` file are corrupt or cut off (the checks before decoding read only their headers), the command stops
@@ -276,6 +285,11 @@ print(report(res["summary"], "stabilized against graded"))
 With its defaults (`device="cuda"`, `encoder=video.NVENC_HEVC`), `stabilize_video` needs what the `stabilize` command
 needs, a CUDA GPU and an ffmpeg with NVENC, and unlike the command it does not check for them first. Elsewhere, pass
 `device="cpu"` and `encoder=video.X265_MAIN10` (`from comfyui_video_denoise import video`), which is much slower.
+
+To measure motion on the frames being stabilized, pass the same `StreamFrames` reader as both arguments to
+`stabilize_iter`. Each frame is read once. A `SegmentWriter` can start at any frame when resuming, then expects
+consecutive frame numbers across segment boundaries. Both it and `write_prores` accept float16 and bfloat16
+frames. For a review excerpt, `loops` is the total number of plays and must be at least one.
 
 `evaluate`'s processes do not run your program again, so a script that calls it needs no
 `if __name__ == "__main__":` guard. `evaluate` does not replace or change your program's main module: its other threads

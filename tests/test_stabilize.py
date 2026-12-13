@@ -6,13 +6,14 @@ The tests at the end check which files a whole-file run keeps, deletes and refus
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
-from conftest import ShiftRaft, ZeroFlowRaft, needs_ffmpeg, noisy_static
+from conftest import ShiftRaft, ZeroFlowRaft, ffprobe_streams, needs_ffmpeg, noisy_static
 
 import comfyui_video_denoise.stabilize_video as stabilize_video_module
 from comfyui_video_denoise.stabilize import FlowCache, blur, luma, stabilize, stabilize_iter, warp
@@ -102,8 +103,9 @@ def test_mask_zero_keeps_the_source(zero_raft: ZeroFlowRaft) -> None:
     assert torch.allclose(out, noisy, atol=1e-3)  # frames pass through half precision on the way
 
 
-def test_frames_are_requested_in_order_once(zero_raft: ZeroFlowRaft) -> None:
-    """Check that every frame is read once, in order, so a streaming decoder can feed the stabilizer."""
+@pytest.mark.parametrize("shared", [False, True], ids=["two-streams", "one-stream"])
+def test_frames_are_requested_in_order_once(zero_raft: ZeroFlowRaft, shared: bool) -> None:
+    """Check that each decoder is read once in order, also when the source is its own reference."""
     _, noisy = noisy_static(n=7)
 
     class Stream:
@@ -118,7 +120,8 @@ def test_frames_are_requested_in_order_once(zero_raft: ZeroFlowRaft) -> None:
             self.seen.append(i)
             return noisy[i]
 
-    s, r = Stream(), Stream()
+    s = Stream()
+    r = s if shared else Stream()
     list(stabilize_iter(s, r, zero_raft, radius=3, device="cpu"))
     assert s.seen == list(range(7))
     assert r.seen == list(range(7))
@@ -201,6 +204,38 @@ def test_small_frames_are_padded_to_the_size_raft_needs() -> None:
     assert flows(0, 1).shape == (1, 2, 80, 200)
     assert shapes == [(1, 3, 128, 128)]
     assert ranges == [((-1.0, 1.0), (-1.0, 1.0))]  # black and white in both, as torchvision's RAFT expects them
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize(("sound", "limit", "heard"), [(0.2, 12, 0.2), (0.8, 12, 0.48), (0.8, 0, 0.8)])
+def test_frame_limit_cuts_only_longer_audio(
+    tmp_path: Path, zero_raft: ZeroFlowRaft, sound: float, limit: int, heard: float
+) -> None:
+    """Keep all requested frames with short audio and cut longer audio only on a frame-limited run.
+
+    At 25 fps the first 12 frames last 0.48 seconds. Copying AAC can round the cut to a whole audio packet.
+
+    """
+    src, ref = tmp_path / "src.mov", tmp_path / "ref.mov"
+    _, frames = noisy_static(n=16)
+    write_prores(frames, src, "25/1")
+    tone = ["-f", "lavfi", "-i", f"sine=sample_rate=48000:duration={sound}"]
+    subprocess.run(["ffmpeg", "-v", "error", "-i", src, *tone, "-c:v", "copy", "-c:a", "aac", ref], check=True)
+    out = stabilize_video(
+        src,
+        ref,
+        tmp_path / "out.mp4",
+        max_frames=limit,
+        radius=1,
+        device="cpu",
+        raft=zero_raft,
+        encoder=X265_MAIN10,
+        torch_threads=torch.get_num_threads(),
+    )
+    assert count_frames(out) == (limit or len(frames))
+    [audio] = ffprobe_streams(out, "codec_name,duration", select="a")
+    assert audio["codec_name"] == "aac"
+    assert float(audio["duration"]) == pytest.approx(heard, abs=1024 / 48000)
 
 
 @pytest.fixture
