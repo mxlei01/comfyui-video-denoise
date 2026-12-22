@@ -300,14 +300,21 @@ def test_probe_takes_two_fields_for_a_frame(tmp_path: Path, name: str) -> None:
 
 
 def test_probe_leaves_out_the_hidden_frames_of_vp8(tmp_path: Path) -> None:
-    """Check a VP8 video with frames that only later frames refer to: each has a packet, and is never shown."""
+    """Check a VP8 video with frames that only later frames refer to: each has a packet, and is never shown.
+
+    Every fifth of its other frames was dropped, so that its rate is their average, and not that of the packets.
+
+    """
     clip = tmp_path / "hidden.webm"
-    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4"]
-    encode = ["-c:v", "libvpx", "-b:v", "150k", "-g", "150", "-auto-alt-ref", "1", "-lag-in-frames", "25"]
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=5", "-vf", "select='mod(n,5)'"]
+    hide = ["-auto-alt-ref", "1", "-lag-in-frames", "16", "-arnr-maxframes", "7"]
+    encode = ["-fps_mode", "passthrough", "-c:v", "libvpx", "-b:v", "200k", *hide]
     for step in ("1", "2"):
         passes = ["-pass", step, "-passlogfile", str(tmp_path / "log")]
         subprocess.run(["ffmpeg", "-v", "error", "-y", *source, *encode, *passes, str(clip)], check=True)
-    assert count_frames(clip) > probe(clip).frames == _decoded(clip) == 100
+    info = probe(clip)
+    assert count_frames(clip) > info.frames == _decoded(clip) == 120
+    assert float(Fraction(info.fps)) == pytest.approx(24, rel=0.005)
 
 
 @pytest.mark.parametrize("packets_of_a_frame", [1, 2])
@@ -471,7 +478,7 @@ def test_probe_gives_the_base_rate_of_a_steady_clip_with_a_long_last_frame(tmp_p
     [
         ("25/1", "25/1", 4, None, "25/1"),
         ("30/1", "500/17", 3.4, None, "30/1"),  # two frames dropped: less than a tenth of a second
-        ("30/1", "0/0", 2, None, "30/1"),  # VP8 in an IVF, which can state a length that is too short
+        ("30/1", "0/0", 2, [1], "30/1"),  # an IVF, which can state a length that is too short
         ("0/0", "25/1", 4, None, "0/0"),
         ("50/1", "25/1", 0, [2], "25/1"),  # an unfinished file, which states no length
         ("50/1", "25/1", 0, [], "25/1"),
@@ -488,6 +495,8 @@ def test_probe_gives_the_base_rate_of_a_steady_clip_with_a_long_last_frame(tmp_p
         ("15/1", "1/20", 2000, [*[1] * 30, 9000] * 5, "15/1"),  # a camera that records only when something moves
         ("50/1", "1/1", 100, [*[2] * 49, -98] * 5, "25/1"),  # recordings joined, each with times from 0 on
         ("1/12", "1/60", 12, [5], "1/60"),  # a slow transport stream, whose length ffprobe gets wrong
+        ("25/1", "25/1", 4.5, [*[1] * 38, *[4, 0, 0, 0] * 3], "25/1"),  # a live recording: some frames came together
+        ("1/1", "0/0", 300000, [1000, 5000, 2000, 4500, 2500], "1/3000"),  # a picture about every hour
     ],
 )
 def test_frame_rate_looks_at_the_frames_only_where_it_has_to(  # noqa: PLR0913 (one argument for each column)
@@ -511,7 +520,7 @@ def test_frame_rate_looks_at_the_frames_only_where_it_has_to(  # noqa: PLR0913 (
 @pytest.mark.parametrize("rate", ["10/1", "24000/1001", "60000/1001"])
 @pytest.mark.parametrize("kind", ["h264", "hevc", "fields"])
 def test_probe_gives_a_raw_stream_the_rate_in_its_header(tmp_path: Path, kind: str, rate: str) -> None:
-    """Check streams without a container: they have no times, and ffprobe gives each an average of 25 a second.
+    """Check streams without a container: they have no times, and ffprobe 6.1 and later give each an average of 25.
 
     The rate in the header of H.264 is that of the fields, also where it is coded in whole frames.
 
@@ -526,7 +535,6 @@ def test_probe_gives_a_raw_stream_the_rate_in_its_header(tmp_path: Path, kind: s
         source = ["-f", "lavfi", "-i", f"testsrc2=size=128x96:rate={rate}", "-frames:v", "30"]
         encode = ["libx265", "-x265-params", "log-level=error"] if kind == "hevc" else ["libx264"]
         subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", *encode, str(clip)], check=True)
-    assert ffprobe_streams(clip, "avg_frame_rate", select="v") == [{"avg_frame_rate": "25/1"}]
     assert (probe(clip).frames, probe(clip).fps) == (30, rate)
 
 
@@ -555,6 +563,19 @@ def test_probe_decodes_no_frames_for_the_rate_of_interlaced_frames_in_one_packet
     assert ffprobe_streams(clip, "field_order", select="v") != [{"field_order": "progressive"}]
     monkeypatch.setattr(video, "_first_times", lambda path: pytest.fail(f"probe decodes frames of {path}"))
     assert probe(clip) == VideoInfo(128, 96, 50, "25/1")
+
+
+def test_probe_gives_a_short_clip_that_was_written_again_and_again_its_rate(tmp_path: Path) -> None:
+    """Check a transport stream of half a second, 12 times in one file: its times fall back every 15 frames.
+
+    They are the file's own all the same, and not wrong ones of ffprobe, which fall back as often (see the slides).
+
+    """
+    once, clip = tmp_path / "once.ts", tmp_path / "clip.ts"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=0.5"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "libx264", str(once)], check=True)
+    clip.write_bytes(12 * once.read_bytes())
+    assert probe(clip) == VideoInfo(128, 96, 180, "30/1")
 
 
 @pytest.mark.parametrize("name", ["slides.mkv", "slides.ts"])

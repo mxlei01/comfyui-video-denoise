@@ -473,6 +473,8 @@ def stabilize_video(
             # Limit only REF. With -shortest a short audio track also cuts frames from the joined video.
             *(["-t", f"{float(n / Fraction(info.fps)):.6f}"] if max_frames else []),
             # OUT's picture starts at 0: start the sound as much sooner as REF's first frame is after the file's start.
+            # Where times may jump, ffmpeg takes a step of more than 10 seconds for a jump, this one too.
+            *(["-dts_delta_threshold", f"{10 + late:.0f}"] if late > 9 else []),
             *(["-itsoffset", f"{-late:.6f}"] if late else []),
             *reading,
             "-i",
@@ -490,8 +492,9 @@ def stabilize_video(
             "-movflags",
             "+faststart",
             _ffmpeg_name(tmp, output=True),
-            # Where times may jump, ffmpeg would start REF at its sound: use one packet of its picture as well.
-            *(["-map", f"1:{_VIDEO}", "-c", "copy", "-frames:v", "1", "-f", "null", "-"] if jumps else []),
+            # Where times may jump, ffmpeg would start REF at its sound: use its picture as well. Use all of it: a sound
+            # that starts more than 10 seconds after the last packet used is taken for a jump, and moved to that packet.
+            *(["-map", f"1:{_VIDEO}", "-c", "copy", "-f", "null", "-"] if jumps else []),
         ],
         check=False,
     )

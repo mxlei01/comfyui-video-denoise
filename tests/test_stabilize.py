@@ -359,6 +359,70 @@ def test_a_sound_that_starts_late_in_a_transport_stream_is_copied(tmp_path: Path
     assert float(sound["duration"]) == pytest.approx(1, abs=0.05)
 
 
+@needs_ffmpeg
+@pytest.mark.parametrize("late", ["sound", "picture", "slides"])
+def test_a_transport_stream_whose_sound_or_picture_comes_much_later_keeps_its_sound_in_step(
+    tmp_path: Path, zero_raft: ZeroFlowRaft, late: str
+) -> None:
+    """Check 12 seconds between the start of the two, and slides that the file holds after 4 minutes of their sound.
+
+    ffmpeg takes a step of more than 10 seconds in the times of such a file for a jump. ffprobe finds no form of a sound
+    that late, and no size of a picture that late.
+
+    """
+    ref = tmp_path / "ref.ts"
+    rate, seconds = ("1/10", 240) if late == "slides" else ("10", 14)
+    picture = ["-f", "lavfi", "-i", f"testsrc2=size=64x48:rate={rate}:duration={seconds}"]
+    tone = ["-f", "lavfi", "-i", f"sine=sample_rate=48000:duration={seconds}"]
+    delay = ["-itsoffset", "12"]
+    inputs = {"sound": [*picture, *delay, *tone], "picture": [*delay, *picture, *tone], "slides": [*picture, *tone]}
+    encode = ["-c:v", "libx264", "-c:a", "aac"]
+    subprocess.run(["ffmpeg", "-v", "error", *inputs[late], *encode, str(ref)], check=True)
+    out = stabilize_video(
+        ref,
+        ref,
+        tmp_path / "out.mp4",
+        radius=1,
+        device="cpu",
+        raft=zero_raft,
+        encoder=X265_MAIN10,
+        torch_threads=torch.get_num_threads(),
+    )
+    [sound] = ffprobe_streams(out, "start_time,duration", select="a")
+    start, end = {"sound": (12, 26), "picture": (0, 2), "slides": (0, 240)}[late]
+    assert float(sound["start_time"]) == pytest.approx(start, abs=0.05)
+    assert float(sound["duration"]) == pytest.approx(end - start, abs=0.1)
+
+
+@needs_ffmpeg
+def test_a_sound_that_only_the_second_of_two_recordings_has_starts_with_it(
+    tmp_path: Path, zero_raft: ZeroFlowRaft
+) -> None:
+    """Check two recordings joined in one transport stream, the first of them silent, each with times from 0 on."""
+    ref = tmp_path / "ref.ts"
+    with ref.open("wb") as joined:
+        for name, silent in (("first.ts", True), ("second.ts", False)):
+            picture = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=4"]
+            tone = [] if silent else ["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=4", "-c:a", "aac"]
+            part = tmp_path / name
+            subprocess.run(["ffmpeg", "-v", "error", *picture, *tone, "-c:v", "libx264", str(part)], check=True)
+            joined.write(part.read_bytes())
+    out = stabilize_video(
+        ref,
+        ref,
+        tmp_path / "out.mp4",
+        radius=1,
+        device="cpu",
+        raft=zero_raft,
+        encoder=X265_MAIN10,
+        torch_threads=torch.get_num_threads(),
+    )
+    assert count_frames(out) == 80
+    [sound] = ffprobe_streams(out, "start_time,duration", select="a")
+    assert float(sound["start_time"]) == pytest.approx(4, abs=0.05)
+    assert float(sound["duration"]) == pytest.approx(4, abs=0.05)
+
+
 @pytest.mark.parametrize(("starts", "empty"), [((5, 0, 30), False), ((5, 60, 90), True)])
 def test_a_track_that_only_a_later_recording_has_does_not_move_or_stop_the_sound(
     tmp_path: Path, zero_raft: ZeroFlowRaft, starts: tuple[int, int, int], empty: bool
