@@ -324,6 +324,26 @@ def test_evaluate_measures_drift_in_8bit_levels_and_spikes_as_the_95th_percentil
     assert res["per_frame_crawl_face"] == {}  # no region maps given
 
 
+def test_evaluate_measures_full_range_video_like_the_same_picture_in_limited_range(tmp_path: Path) -> None:
+    """Check one noisy picture stored in both ranges: a phone's full-range video against what `stabilize` writes of it.
+
+    Measured as they are stored, the full-range one reads about 16 % more noise and detail, and a drift of 7 levels.
+
+    """
+    picture = "testsrc2=size=256x192:rate=10:duration=0.6,noise=alls=8:allf=t"
+    sources = {}
+    for label, levels, pixels in (("base", "tv", "yuv420p"), ("full", "pc", "yuvj420p")):
+        clip = tmp_path / f"{label}.mp4"
+        convert = ["-vf", f"scale=out_range={levels},format={pixels}", "-c:v", "libx264", "-crf", "8"]
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", picture, *convert, str(clip)], check=True)
+        sources[label] = Source(clip)
+    res = evaluate(sources, n=6, width=256, height=192, cache_dir=tmp_path / "cache", workers=1)["summary"]
+    limited, full = res["base"]["all"], res["full"]["all"]
+    assert full["drift"] < 0.5
+    for metric in ("crawl", "crawl_lf", "grain", "texture"):
+        assert full[metric] == pytest.approx(limited[metric], rel=0.04), metric
+
+
 def test_evaluate_measures_each_source_from_its_own_first_frame(tmp_path: Path) -> None:
     """Check that each source is read from its own first frame: an excerpt of the base's window measures like it."""
     _, frames = noisy_static(n=8, h=192, w=256, sigma=0.03, seed=3)

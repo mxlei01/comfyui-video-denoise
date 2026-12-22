@@ -40,6 +40,7 @@ import comfyui_video_denoise.stabilize_video as stabilize_video_module
 from comfyui_video_denoise import video
 from comfyui_video_denoise.stabilize_video import _fingerprint, segment_chain, stabilize_video
 from comfyui_video_denoise.video import (
+    BT709_TAGS,
     X265_MAIN10,
     SegmentWriter,
     StreamFrames,
@@ -2214,7 +2215,8 @@ def test_decode_luma_of_a_video_of_odd_width_caches_every_frame(tmp_path: Path) 
     path = tmp_path / "odd.nut"
     raw = ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "25", "-i", "-"]
     subprocess.run(["ffmpeg", "-v", "error", *raw, "-c:v", "rawvideo", str(path)], input=pictures.tobytes(), check=True)
-    decode = ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-"]
+    rec709 = ["-vf", "scale=out_color_matrix=bt709:out_range=tv", "-f", "rawvideo", "-pix_fmt", "yuv422p10le"]
+    decode = ["ffmpeg", "-v", "error", "-i", str(path), *rec709, "-"]
     whole = subprocess.run(decode, capture_output=True, check=True).stdout
     assert len(whole) == n * (w + 2 * 33) * h * 2  # a luma plane and two 33-pixel-wide chroma planes a frame
     luma = np.frombuffer(whole, np.uint16).reshape(n, -1)[:, : w * h].reshape(n, h, w)
@@ -2384,6 +2386,95 @@ def test_readers_take_a_window_before_damaged_frames(tmp_path: Path) -> None:
     assert np.array_equal(read_rgb8(bad, range(6), 128, 96), read_rgb8(good, range(6), 128, 96))
 
 
+@pytest.mark.parametrize("first", [0, 2])
+@pytest.mark.parametrize(("pixels", "levels"), [("yuvj420p", "pc"), ("yuv420p", "tv")])
+def test_decode_luma_gives_full_range_video_in_the_levels_of_limited_range_video(
+    tmp_path: Path, pixels: str, levels: str, first: int
+) -> None:
+    """Check black and white of both kinds: 64 and 940 in ten bits, not the 0 and 1020 that full-range video stores."""
+    clip, cache = tmp_path / "clip.mp4", tmp_path / "luma.npy"
+    halves = "color=black:size=128x96:rate=25:duration=0.2,drawbox=x=64:w=64:h=96:t=fill:color=white"
+    convert = ["-vf", f"scale=out_range={levels},format={pixels}", "-color_range", levels]
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", halves, *convert, "-c:v", "libx264", "-qp", "0", str(clip)],
+        check=True,
+    )
+    decode_luma(clip, cache, 128, 96, first, 3)
+    luma = np.load(cache)
+    assert int(luma[:, :, :60].max()) == 64
+    assert int(luma[:, :, 68:].min()) == pytest.approx(940, abs=4)  # to one 8-bit level
+
+
+# red, green, blue, skin, leaves and grey
+_COLOURS = ["0xC82828", "0x28C828", "0x2828C8", "0xC89678", "0x507832", "0x808080"]
+_BT601 = ["-colorspace", "smpte170m", "-color_primaries", "smpte170m", "-color_trc", "smpte170m"]
+_BT2020 = ["-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "bt709"]
+
+
+@pytest.mark.parametrize(
+    ("matrix", "levels", "pixels", "encode"),
+    [
+        ("bt709", "tv", "yuv420p", ["-c:v", "libx264", "-qp", "0", *BT709_TAGS]),
+        ("bt709", "tv", "yuv420p", ["-c:v", "libx264", "-qp", "0"]),
+        ("bt709", "tv", "gbrp", ["-c:v", "ffv1"]),
+        ("bt601", "tv", "yuv420p", ["-c:v", "libx264", "-qp", "0", *_BT601]),
+        ("bt601", "pc", "yuvj420p", ["-c:v", "libx264", "-qp", "0", *_BT601, "-color_range", "pc"]),
+        ("bt601", "pc", "yuvj422p", ["-c:v", "mjpeg", "-q:v", "1"]),
+        ("bt2020", "tv", "yuv422p10le", ["-c:v", "ffv1", *_BT2020]),
+    ],
+    ids=["rec709", "untagged", "rgb", "bt601", "phone", "mjpeg", "bt2020"],
+)
+def test_decode_luma_gives_the_rec709_luma_of_any_video(
+    tmp_path: Path, matrix: str, levels: str, pixels: str, encode: list[str]
+) -> None:
+    """Check six colours stored in seven ways against their Rec.709 luma in limited range.
+
+    Taken as they are stored, those of BT.601 video would be up to 18 of 255 levels off, and as RGB as well.
+
+    """
+    clip, cache = tmp_path / "clip.mkv", tmp_path / "luma.npy"
+    inputs = [arg for c in _COLOURS for arg in ("-f", "lavfi", "-i", f"color=c={c}:s=32x64:r=10:d=0.4,format=gbrp")]
+    tags = "" if "-colorspace" in encode or pixels == "gbrp" else ",setparams=colorspace=unknown"
+    graph = f"hstack=6,scale=out_color_matrix={matrix}:out_range={levels}:flags=accurate_rnd,format={pixels}{tags}"
+    convert = ["-filter_complex", "".join(f"[{i}]" for i in range(6)) + graph]
+    subprocess.run(["ffmpeg", "-v", "error", *inputs, *convert, *encode, str(clip)], check=True)
+    decode_luma(clip, cache, 192, 64, 1, 2)
+    measured = [float(np.load(cache)[:, 8:-8, 32 * i + 8 : 32 * i + 24].mean()) for i in range(6)]
+    rgb = np.array([[int(c[i : i + 2], 16) for i in (2, 4, 6)] for c in _COLOURS]) / 255
+    assert measured == pytest.approx(64 + 876 * rgb @ [0.2126, 0.7152, 0.0722], abs=8)  # to two 8-bit levels
+
+
+def test_decode_luma_converts_a_recording_whose_first_keyframe_is_late(tmp_path: Path) -> None:
+    """Check that BT.601 video is converted by the tag of its first frame, however many packets come before that."""
+    whole, late = tmp_path / "whole.ts", tmp_path / "late.ts"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=5", "-pix_fmt", "yuv420p"]
+    encode = ["-c:v", "libx264", "-g", "100", "-sc_threshold", "0", *_BT601]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(whole)], check=True)
+    data = whole.read_bytes()
+    late.write_bytes(data[188 * (len(data) // 188 // 10) :])  # without the first keyframe, so it begins at frame 100
+    assert probe(late).frames == 25
+    decode_luma(whole, tmp_path / "whole.npy", 128, 96, 100, 3)
+    decode_luma(late, tmp_path / "late.npy", 128, 96, 0, 3)
+    assert np.array_equal(np.load(tmp_path / "late.npy"), np.load(tmp_path / "whole.npy"))
+
+
+def test_decode_luma_reads_prores_whose_header_names_no_matrix(tmp_path: Path) -> None:
+    """Check that ProRes with 0 for the colours in its frame headers measures like the original.
+
+    ffmpeg takes the 0 for the matrix of RGB, and refuses to convert such video from version 8.1 on.
+
+    """
+    clip, odd = tmp_path / "clip.mov", tmp_path / "odd.mov"
+    write_prores(torch.rand(3, 64, 96, 3, generator=torch.Generator().manual_seed(0)), clip, "25/1")
+    data = bytearray(clip.read_bytes())
+    for frame in re.finditer(b"icpf", clip.read_bytes()):
+        data[frame.start() + 18 : frame.start() + 21] = bytes(3)  # the primaries, the transfer and the matrix
+    odd.write_bytes(data)
+    for path in (clip, odd):
+        decode_luma(path, path.with_suffix(".npy"), 96, 64, 0, 3)
+    assert np.array_equal(np.load(odd.with_suffix(".npy")), np.load(clip.with_suffix(".npy")))
+
+
 def test_decode_luma_decodes_a_video_again_that_changed_during_the_decode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2402,7 +2493,8 @@ def test_decode_luma_decodes_a_video_again_that_changed_during_the_decode(
 
     def replaced_meanwhile(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
         """Move the other file over the video once ffmpeg has delivered its frames, then wait for ffmpeg."""
-        other.replace(clip)
+        if isinstance(process.args, list) and process.args[0] == "ffmpeg":
+            other.replace(clip)
         return wait(process, timeout=timeout)
 
     with monkeypatch.context() as m:

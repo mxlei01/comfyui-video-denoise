@@ -1,7 +1,8 @@
 """How much noise a version removed, and what it did to detail, measured against the original.
 
-All metrics are in 8-bit code values on luma, computed per frame pair and averaged. Flow comes from the BASE
-(OpenCV DIS, forward-backward checked), so every version is judged along the same true motion.
+All metrics are in 8-bit code values on luma, computed per frame pair and averaged. The luma is that of limited-range
+Rec.709 video, to which other video is converted. Flow comes from the BASE (OpenCV DIS, forward-backward checked), so
+every version is judged along the same true motion.
 
 - ``crawl``: motion-compensated frame-to-frame change in flat areas (the "boiling").
 - ``crawl_lf``: the same after a sigma-2.5 blur: the blotchy, slow crawl that still shows on a phone.
@@ -315,7 +316,7 @@ def _work(t: int) -> dict:
 
 
 # The number of the luma caches' format, a part of their names: raised whenever what a cache holds changes.
-_CACHE_FORMAT = 2  # decode the first video stream even when ffmpeg would choose another
+_CACHE_FORMAT = 3  # every video as limited-range Rec.709 luma
 
 
 def cache_name(source: Source, n: int) -> str:
