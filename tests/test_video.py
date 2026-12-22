@@ -411,6 +411,26 @@ def test_probe_judges_the_rate_by_the_whole_video(tmp_path: Path) -> None:
     assert float(info.frames / Fraction(info.fps)) == pytest.approx((1200 + 5 * 250) / 60, rel=0.01)
 
 
+@pytest.mark.parametrize("rates", [(30, 24), (24, 30)])
+@pytest.mark.parametrize("suffix", ["mp4", "mkv"])
+def test_probe_gives_the_average_rate_where_a_phone_changes_its_own(
+    tmp_path: Path, rates: tuple[int, int], suffix: str
+) -> None:
+    """Check ten seconds at each of two rates, as from a phone in changing light, of which ffprobe gives only one.
+
+    The frames of both are about one step of that rate apart, so there are no gaps.
+
+    """
+    clip, (first, then) = tmp_path / f"clip.{suffix}", rates
+    source = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30", "-frames:v", str(10 * (first + then))]
+    times = f"settb=1/600,setpts='600*if(lt(N,{10 * first}),N/{first},10+(N-{10 * first})/{then})'"
+    encode = ["-fps_mode", "passthrough", "-enc_time_base", "1/600", "-c:v", "libx264", "-preset", "ultrafast"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-vf", times, *encode, str(clip)], check=True)
+    info = probe(clip)
+    assert info.frames == 540
+    assert float(Fraction(info.fps)) == pytest.approx(27, rel=0.002)
+
+
 def test_probe_gives_the_average_rate_of_a_clip_with_dropped_frames(tmp_path: Path) -> None:
     """Check a clip at 30 frames a second of which every fifth is missing: it lasts as long as before."""
     clip = tmp_path / "dropped.mp4"
@@ -451,6 +471,7 @@ def test_probe_gives_the_base_rate_of_a_steady_clip_with_a_long_last_frame(tmp_p
     [
         ("25/1", "25/1", 4, None, "25/1"),
         ("30/1", "500/17", 3.4, None, "30/1"),  # two frames dropped: less than a tenth of a second
+        ("30/1", "0/0", 2, None, "30/1"),  # VP8 in an IVF, which can state a length that is too short
         ("0/0", "25/1", 4, None, "0/0"),
         ("50/1", "25/1", 0, [2], "25/1"),  # an unfinished file, which states no length
         ("50/1", "25/1", 0, [], "25/1"),
@@ -462,22 +483,24 @@ def test_probe_gives_the_base_rate_of_a_steady_clip_with_a_long_last_frame(tmp_p
         ("30/1", "25/1", 4, [1, 1, 1, 1, 2] * 5, "25/1"),  # every sixth frame dropped
         ("90000/1", "2997/100", 3.34, [2980, 3005, 3015] * 5, "30/1"),  # a phone's clock
         ("60/1", "20/1", 5, [1] * 50 + [5] * 50, "20/1"),  # two rates
+        ("30/1", "80/3", 3.75, [1] * 25 + [1.25] * 25, "80/3"),  # a phone that goes from 30 frames a second to 24
+        ("24/1", "24/1", 3.75, [1] * 25 + [0.8] * 25, "80/3"),  # and from 24 to 30, in an MKV
         ("15/1", "1/20", 2000, [*[1] * 30, 9000] * 5, "15/1"),  # a camera that records only when something moves
         ("50/1", "1/1", 100, [*[2] * 49, -98] * 5, "25/1"),  # recordings joined, each with times from 0 on
         ("1/12", "1/60", 12, [5], "1/60"),  # a slow transport stream, whose length ffprobe gets wrong
     ],
 )
 def test_frame_rate_looks_at_the_frames_only_where_it_has_to(  # noqa: PLR0913 (one argument for each column)
-    monkeypatch: pytest.MonkeyPatch, base: str, average: str, seconds: float, steps: list[int] | None, rate: str
+    monkeypatch: pytest.MonkeyPatch, base: str, average: str, seconds: float, steps: list[float] | None, rate: str
 ) -> None:
     """Check the rate of 100 frames from ffprobe's two rates, their length and their distances in steps of the base."""
     asked: list[str | os.PathLike] = []
 
-    def packet_times(path: str | os.PathLike) -> tuple[list[float], list[float], float]:
+    def packet_times(path: str | os.PathLike) -> tuple[list[float], list[float], list[float]]:
         """Return the times of frames that are ``steps`` apart, twice over, and record the call."""
         asked.append(path)
         times = [float(tick / Fraction(base)) for tick in itertools.accumulate((steps or []) * 2, initial=0)]
-        return times, times, 0
+        return times, times, []
 
     monkeypatch.setattr(video, "_packet_times", packet_times)
     stream = {"r_frame_rate": base, "avg_frame_rate": average}
@@ -507,6 +530,20 @@ def test_probe_gives_a_raw_stream_the_rate_in_its_header(tmp_path: Path, kind: s
     assert (probe(clip).frames, probe(clip).fps) == (30, rate)
 
 
+@pytest.mark.parametrize("kind", ["h264", "hevc"])
+def test_probe_gives_a_raw_stream_that_begins_between_two_keyframes_its_rate(tmp_path: Path, kind: str) -> None:
+    """Check the dump of a stream: its first 60 packets give no frame, and ffprobe lets some of them last too long."""
+    whole, clip = tmp_path / "whole.mp4", tmp_path / f"clip.{kind}"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=50", "-frames:v", "200", "-g", "100"]
+    x265 = ["libx265", "-x265-params", "log-level=error:min-keyint=100:scenecut=0"]
+    encoder = x265 if kind == "hevc" else ["libx264", "-keyint_min", "100", "-sc_threshold", "0"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", *encoder, str(whole)], check=True)
+    cut = ["-c", "copy", "-bsf:v", f"{kind}_mp4toannexb,noise=drop='lt(n,60)'"]
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(whole), *cut, str(clip)], check=True)
+    assert count_frames(clip) == 140
+    assert probe(clip) == VideoInfo(128, 96, 100, "50/1")
+
+
 def test_probe_decodes_no_frames_for_the_rate_of_interlaced_frames_in_one_packet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -518,6 +555,20 @@ def test_probe_decodes_no_frames_for_the_rate_of_interlaced_frames_in_one_packet
     assert ffprobe_streams(clip, "field_order", select="v") != [{"field_order": "progressive"}]
     monkeypatch.setattr(video, "_first_times", lambda path: pytest.fail(f"probe decodes frames of {path}"))
     assert probe(clip) == VideoInfo(128, 96, 50, "25/1")
+
+
+@pytest.mark.parametrize("name", ["slides.mkv", "slides.ts"])
+def test_probe_gives_slides_with_sound_their_rate_and_size(tmp_path: Path, name: str) -> None:
+    """Check frames that are 10 seconds apart, of which ffprobe reads too few at first.
+
+    It gets the decoding times of the MKV wrong: they fall back again and again. It gives the transport stream no size.
+
+    """
+    clip = tmp_path / name
+    slides = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=1/10:duration=240"]
+    talk = ["-f", "lavfi", "-i", "sine=sample_rate=8000:duration=240"]
+    subprocess.run(["ffmpeg", "-v", "error", *slides, *talk, "-c:v", "libx264", "-c:a", "aac", str(clip)], check=True)
+    assert probe(clip) == VideoInfo(128, 96, 24, "1/10")
 
 
 def test_probe_gives_the_rate_of_the_frames_and_not_of_the_fields(tmp_path: Path) -> None:
@@ -613,13 +664,25 @@ def test_probe_gives_the_size_a_rotated_video_is_decoded_at(
     assert torch.equal(read_frames(rotated, 0, 2, info.width, info.height), upright)
 
 
-def test_probe_gives_the_size_that_ffmpeg_crops_a_clean_aperture_to(tmp_path: Path) -> None:
-    """Check a MOV that shows 120x88 of its 128x96 pixels: ffmpeg crops its frames so from 7.1 on, and not before."""
-    clip = tmp_path / "aperture.mov"
+@pytest.mark.parametrize("degrees", [0, 90])
+@pytest.mark.parametrize(("width", "height"), [(120, 88), (127, 96), (128, 95)])
+def test_probe_gives_the_size_that_ffmpeg_crops_a_clean_aperture_to(
+    tmp_path: Path, width: int, height: int, degrees: int
+) -> None:
+    """Check a MOV that shows only a part of its 128x96 pixels: ffmpeg crops its frames so from 7.1 on, not before.
+
+    It rounds an odd size down to whole samples of colour, and turns the frames after that.
+
+    """
+    whole, clip = tmp_path / "whole.mov", tmp_path / "aperture.mov"
     source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=1"]
-    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "libx264", str(clip)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "libx264", "-pix_fmt", "yuv420p", str(whole)], check=True)
+    turned = ["-display_rotation", str(degrees), "-i", str(whole), "-c", "copy", str(clip)]
+    subprocess.run(["ffmpeg", "-v", "error", *turned], check=True)
     data = clip.read_bytes()
-    aperture = struct.pack(">I4s8I", 40, b"clap", 120, 1, 88, 1, 0, 1, 0, 1)
+    # the part's width and height, and how far its middle is from the picture's: it begins at the top left corner
+    middle = (width - 128, 2, height - 96, 2)
+    aperture = struct.pack(">I4s4IiIiI", 40, b"clap", width, 1, height, 1, *middle)
     end = data.index(b"avc1", data.index(b"stsd")) - 4
     end += int.from_bytes(data[end : end + 4], "big")  # the end of the sample description
     for box in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1"):  # each holds the next; moov is last

@@ -53,6 +53,7 @@ from .video import (
     VideoInfo,
     _ffmpeg_name,
     _picture_start,
+    _reading,
     _same_file,
     check_output,
     count_frames,
@@ -455,7 +456,8 @@ def stabilize_video(
     lst = seg_dir / "concat.txt"
     lst.write_bytes(os.fsencode("".join(_join_entry(p, lst) for p in chain)))  # in the encoding of file names
     tmp = _partial(out)
-    late, jumps = _picture_start(ref)
+    reading = _reading(ref)
+    late, jumps = _picture_start(ref, reading=reading)
     r = subprocess.run(
         [
             "ffmpeg",
@@ -472,12 +474,7 @@ def stabilize_video(
             *(["-t", f"{float(n / Fraction(info.fps)):.6f}"] if max_frames else []),
             # OUT's picture starts at 0: start the sound as much sooner as REF's first frame is after the file's start.
             *(["-itsoffset", f"{-late:.6f}"] if late else []),
-            # To copy a sound, ffmpeg must have read some of it. In a transport stream it can start late: read on, by up
-            # to 200 megabytes or seconds, and not by the 5 megabytes or 7 seconds that ffmpeg reads otherwise.
-            "-probesize",
-            "200M",
-            "-analyzeduration",
-            "200M",
+            *reading,
             "-i",
             _ffmpeg_name(ref),
             "-map",

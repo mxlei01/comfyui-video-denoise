@@ -176,9 +176,10 @@ def _frame_rate(
     The base rate is the lowest that fits the time of every frame. Where frames come unevenly or some were dropped, as
     in many recordings of phones and screens, it is the rate of the stream's clock, such as 90000 a second, or the one
     that the frames would have without the gaps. It can be the rate of the fields of an interlaced video. At such a
-    rate the frames do not last as long as the video, and the picture would end before the sound. Then go by the times
-    of the frames, and also where the file states no length. A raw stream has no times, and ffprobe gives any of them an
-    average of 25: then go by how long its packets last.
+    rate the frames do not last as long as the video, and the picture would end before the sound. ffprobe looks only at
+    the start of the file, so the rate of a recording that gets faster later is too low, and the picture would end after
+    the sound. Then go by the times of the frames, and also where the file states no length. A raw stream has no times,
+    and ffprobe gives any of them an average of 25: then go by how long its packets last.
 
     Args:
         path: the video.
@@ -191,19 +192,23 @@ def _frame_rate(
     base, average = stream["r_frame_rate"], stream.get("avg_frame_rate", "0/0")
     if base.endswith("/0") or frames < 2:
         return base
-    if seconds and not average.startswith("0/"):  # ffprobe can get the length of a slow transport stream wrong
-        seconds = max(seconds, frames / Fraction(average))
-    if not fields and seconds and seconds - frames / Fraction(base) <= min(_IN_STEP, seconds / 10):
+    averaged, lasts, in_step = not average.startswith("0/"), frames / Fraction(base), min(_IN_STEP, seconds / 10)
+    # The average can tell that the frames last longer, where ffprobe gets the length of a slow transport stream wrong.
+    # Without one, as for VP8 in an IVF, the length that the file states can be too short.
+    ends_early = max(seconds, frames / Fraction(average) if averaged else 0) - lasts > in_step
+    ends_late = averaged and lasts - seconds > in_step
+    if not fields and seconds and not ends_early and not ends_late:
         return base
     decoded, shown, lasting = _packet_times(path)
     if fields:
         decoded = shown = _first_times(path)
     rate = _rate_of(decoded, shown, Fraction(base))
+    packets = frames if fields else len(lasting)
     # film can be shown for two and three fields in turn, so a frame can last two and a half steps in the mean
-    if rate is None and (halves := round(2 * lasting * Fraction(base) / frames)):
+    if rate is None and packets and (halves := round(2 * sum(lasting) * Fraction(base) / packets)):
         rate = 2 * Fraction(base) / halves
     if rate is None:
-        return base if average.startswith("0/") else average
+        return average if averaged else base
     return f"{rate.numerator}/{rate.denominator}"
 
 
@@ -211,8 +216,9 @@ def _rate_of(decoded: Sequence[float], shown: Sequence[float], base: Fraction) -
     """Return the rate of frames whose times are multiples of ``1 / base``, or None if the times do not tell.
 
     If most frames are the same step apart, take the rate that follows, provided that it keeps the picture in step with
-    the sound over the whole length, or that there are only a few gaps. Else take the average rate. Look at neighbours
-    first, then at every second frame: film on an NTSC DVD shows its frames for two and three fields in turn.
+    the sound over the whole length, or would do so but for a few gaps. Else take the average rate: a phone that goes
+    from 30 frames a second to 24 has no gaps. Look at neighbours first, then at every second frame: film on an NTSC DVD
+    shows its frames for two and three fields in turn.
 
     Args:
         decoded: when the frames are decoded, in seconds, in the order they are stored in. Frames that are shown
@@ -232,28 +238,33 @@ def _rate_of(decoded: Sequence[float], shown: Sequence[float], base: Fraction) -
     frames = len(ahead) + len(shown) - len(decoded)
     if lasts <= 0:
         return None
+    in_step = min(_IN_STEP, lasts / 10)
     for apart in (1, 2):
-        steps = Counter(round((b - a) * float(base)) for a, b in zip(decoded, decoded[apart:], strict=False))
-        step, steady = max(steps.items(), key=itemgetter(1), default=(0, 0))
-        if step > 0 and steady > steps.total() / 2:
+        times = [b - a for a, b in zip(decoded, decoded[apart:], strict=False)]
+        steps = [round(time * float(base)) for time in times]
+        step, steady = max(Counter(steps).items(), key=itemgetter(1), default=(0, 0))
+        if step > 0 and steady > len(steps) / 2:
             rate = base * apart / step
-            in_step = abs(lasts - frames / rate) <= min(_IN_STEP, lasts / 10)
-            if in_step or steps.total() - steady <= _FEW_GAPS:
+            # how much longer than at that rate the frames last that seem to keep it, each time counted ``apart`` times
+            off = sum(time for time, n in zip(times, steps, strict=True) if n == step) / apart - steady / rate
+            few_gaps = len(steps) - steady <= _FEW_GAPS and abs(off) <= in_step
+            if few_gaps or abs(lasts - frames / rate) <= in_step:
                 return rate
     return (frames / Fraction(lasts)).limit_denominator(1001)
 
 
-def _packet_times(path: str | os.PathLike) -> tuple[list[float], list[float], float]:
-    """Return when the video's packets for display are decoded and shown, and how long they last together, in seconds.
+def _packet_times(path: str | os.PathLike) -> tuple[list[float], list[float], list[float]]:
+    """Return when the video's packets for display are decoded and shown, and how long they last, in seconds.
 
     The times are in the order of the packets in the file. An AVI does not say when a packet is shown, and an MPEG
     program stream says it of some packets only: then the time it is decoded at stands in. Where a file does not say
-    when packets are decoded, it is when they are shown, in order. A raw stream says neither.
+    when packets are decoded, it is when they are shown, in order. A raw stream says neither. How long they last is
+    given from the first keyframe on: ffprobe does not know the rate of a raw stream before it.
 
     """
     entries = ["-show_entries", "packet=pts_time,dts_time,duration_time,flags:packet_side_data=", "-of", "csv=p=0"]
     args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
-    decoded, shown, lasting = [], [], 0.0
+    decoded, shown, lasting, begun = [], [], [], False
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
         assert process.stdout is not None
         for line in process.stdout:
@@ -262,12 +273,19 @@ def _packet_times(path: str | os.PathLike) -> tuple[list[float], list[float], fl
             pts, dts, duration, flags = line.split(",")[:4]
             if "D" in flags:
                 continue
+            if "K" in flags and not begun:
+                lasting, begun = [], True
             if duration != "N/A":
-                lasting += float(duration)
+                lasting.append(float(duration))
             if dts != "N/A":
                 decoded.append(float(dts))
             if pts != "N/A" or dts != "N/A":
                 shown.append(float(dts if pts == "N/A" else pts))
+    # An MKV does not say when packets are decoded. ffprobe works it out, but takes the times at which they are shown if
+    # it has not noticed that frames are reordered. Those fall back at least once in 17 packets: H.264 and HEVC show no
+    # more than 16 frames ahead of one that is stored before them. Where recordings were joined, times fall back once.
+    if sum(b < a for a, b in pairwise(decoded)) > len(decoded) / 20:
+        decoded = []
     return decoded or sorted(shown), shown, lasting
 
 
@@ -284,8 +302,8 @@ def probe(path: str | os.PathLike) -> VideoInfo:
     """Read the first video stream's size, frame count and frame rate.
 
     The size is the one ffmpeg decodes to. It turns frames upright, so width and height are swapped for a stream rotated
-    by 90 or 270 degrees. From 7.1 on it leaves out what the file marks as not to be shown (a clean aperture), and
-    ffprobe then lists that as cropped.
+    by 90 or 270 degrees. From 7.1 on it leaves out what the file marks as not to be shown (a clean aperture), rounded
+    to whole samples of colour. ffprobe then lists that as cropped: take the size of the first frame.
 
     Count packets if the container's count is missing, disagrees with the timing or holds more than the frames shown. A
     cut copied from between keyframes can keep earlier packets for decoding without displaying their frames. Leave out
@@ -334,13 +352,22 @@ def probe(path: str | os.PathLike) -> VideoInfo:
     frames, lost = None if too_many else _reported_frames(s), 0
     if frames is None or _hides_frames(path, reordered=bool(s.get("has_b_frames"))):
         frames, lost = _frames_given(path, hidden=s.get("codec_name") == "vp8", fields=fields)
-    sides = s.get("side_data_list", [])
-    width = int(s["width"]) - sum(d.get("crop_left", 0) + d.get("crop_right", 0) for d in sides)
-    height = int(s["height"]) - sum(d.get("crop_top", 0) + d.get("crop_bottom", 0) for d in sides)
+    width, height, sides = int(s["width"]), int(s["height"]), s.get("side_data_list", [])
     if any(round(d.get("rotation", 0)) % 180 == 90 for d in sides):
         width, height = height, width
+    cropped = any(d.get(f"crop_{edge}") for d in sides for edge in ("top", "bottom", "left", "right"))
+    if cropped or not width:  # ffprobe gives a size of 0 where it does not read enough of a transport stream
+        width, height = _size_given(path) or (width, height)
     seconds = int(s.get("duration_ts", 0)) * Fraction(s["time_base"]) or Fraction(data["format"].get("duration", 0))
     return VideoInfo(width, height, frames, _frame_rate(path, s, frames, seconds, fields=fields and lost > 0))
+
+
+def _size_given(path: str | os.PathLike) -> tuple[int, int] | None:
+    """Return the width and height of the first frame that ffmpeg gives for the video, or None if it gives none."""
+    args = ["ffmpeg", "-v", "error", "-i", _ffmpeg_name(path), "-map", f"0:{_VIDEO}", "-frames:v", "1"]
+    listed = subprocess.run([*args, "-f", "framecrc", "-"], capture_output=True, text=True, check=False).stdout
+    size = re.search(r"^#dimensions 0: (\d+)x(\d+)$", listed, re.MULTILINE)
+    return (int(size[1]), int(size[2])) if size else None
 
 
 def count_frames(path: str | os.PathLike) -> int:
@@ -425,7 +452,26 @@ def _lost(path: str | os.PathLike, packets: int) -> int:
     return shown - decoded if decoded else 0
 
 
-def _picture_start(path: str | os.PathLike, *, tracks: int | None = None) -> tuple[float, bool]:
+def _reading(path: str | os.PathLike) -> list[str]:
+    """Return the input options with which ffmpeg can copy every audio track of ``path``.
+
+    To copy a sound, ffmpeg must have read some of it. In a transport stream it can start late: then read on for it, by
+    up to 200 megabytes or seconds, and not by the 5 megabytes or 7 seconds that ffmpeg and ffprobe read by themselves.
+    Do so only where a track needs it. In recordings that were joined, ffmpeg would also find the tracks that only a
+    later one has. These move the start of the file if they start earlier, and end the copy in an error if they are
+    empty.
+
+    """
+    entries = ["-select_streams", "a", "-show_entries", "stream=sample_rate", "-of", "json"]
+    args = ["ffprobe", "-v", "error", *entries, _ffmpeg_name(path)]
+    streams = json.loads(subprocess.run(args, capture_output=True, check=True).stdout)["streams"]
+    known = all(int(s.get("sample_rate", 0)) for s in streams)
+    return [] if known else ["-probesize", "200M", "-analyzeduration", "200M"]
+
+
+def _picture_start(
+    path: str | os.PathLike, *, tracks: int | None = None, reading: Sequence[str] = ()
+) -> tuple[float, bool]:
     """Return how many seconds after the start of the file the video's first frame is, and whether its times may jump.
 
     The start is where ffmpeg starts the file when it uses its video and its sound. The first frame comes later where
@@ -435,10 +481,11 @@ def _picture_start(path: str | os.PathLike, *, tracks: int | None = None) -> tup
     Args:
         path: the video.
         tracks: how many of its audio tracks are used, from the first on; None for all.
+        reading: the input options that ffmpeg gets for it, if they change which streams it finds.
 
     """
     wanted = "format=format_name,start_time:stream=codec_type,start_time:stream_disposition=attached_pic"
-    args = ["ffprobe", "-v", "error", "-show_entries", wanted, "-of", "json", _ffmpeg_name(path)]
+    args = ["ffprobe", "-v", "error", *reading, "-show_entries", wanted, "-of", "json", _ffmpeg_name(path)]
     data = json.loads(subprocess.run(args, capture_output=True, check=True).stdout)
     jumps = not _JUMPING.isdisjoint(data["format"]["format_name"].split(","))
     kinds: dict[str | None, list[dict[str, Any]]] = {}

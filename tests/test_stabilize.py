@@ -359,6 +359,42 @@ def test_a_sound_that_starts_late_in_a_transport_stream_is_copied(tmp_path: Path
     assert float(sound["duration"]) == pytest.approx(1, abs=0.05)
 
 
+@pytest.mark.parametrize(("starts", "empty"), [((5, 0, 30), False), ((5, 60, 90), True)])
+def test_a_track_that_only_a_later_recording_has_does_not_move_or_stop_the_sound(
+    tmp_path: Path, zero_raft: ZeroFlowRaft, starts: tuple[int, int, int], empty: bool
+) -> None:
+    """Check three recordings joined in one transport stream, the second of which has another audio track.
+
+    ffmpeg finds that track only if it reads on beyond the first recording, of 6 megabytes. Its sound would start the
+    file earlier, and without any sound it could not be copied.
+
+    """
+    ref = tmp_path / "ref.ts"
+    with ref.open("wb") as joined:
+        for start, seconds, tracks in zip(starts, (7, 1, 2), (1, 2, 1), strict=True):
+            part = tmp_path / f"{start}.ts"
+            picture = ["-f", "lavfi", "-i", f"color=gray:size=320x192:rate=10:duration={seconds},noise=alls=100:allf=t"]
+            tone = ["-f", "lavfi", "-i", f"sine=sample_rate=48000:duration={seconds}"]
+            encode = ["-map", "0", *["-map", "1"] * tracks, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"]
+            sound = ["-c:a", "aac", *(["-bsf:a:1", "noise=drop=1"] if empty and tracks > 1 else [])]
+            shift = ["-output_ts_offset", str(start), str(part)]
+            subprocess.run(["ffmpeg", "-v", "error", *picture, *tone, *encode, *sound, *shift], check=True)
+            joined.write(part.read_bytes())
+    out = stabilize_video(
+        ref,
+        ref,
+        tmp_path / "out.mp4",
+        radius=1,
+        device="cpu",
+        raft=zero_raft,
+        encoder=X265_MAIN10,
+        torch_threads=torch.get_num_threads(),
+    )
+    assert count_frames(out) == 100
+    [sound] = ffprobe_streams(out, "start_time", select="a")
+    assert float(sound["start_time"]) == pytest.approx(0, abs=0.05)
+
+
 @pytest.fixture
 def clip_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Write an 8-frame 64x48 ProRes clip, clip.mov, into ``tmp_path``, and make that the current folder.
