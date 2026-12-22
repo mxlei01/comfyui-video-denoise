@@ -116,6 +116,23 @@ def test_the_sound_starts_with_the_tracks_that_are_used(tmp_path: Path) -> None:
     assert video._sound_input(dub)[1] == pytest.approx(-0.6, abs=0.05)
 
 
+def test_the_sound_starts_with_its_own_recording(tmp_path: Path) -> None:
+    """Check three recordings joined in a transport stream: one without sound, and two whose sounds are two tracks.
+
+    ffprobe reads the last 250 kB of the file early, so it numbers the last sound first, unless it reads all before.
+
+    """
+    clip = tmp_path / "clip.ts"
+    silent = ["-f", "lavfi", "-i", "testsrc2=size=320x192:rate=10:duration=8"]
+    large = ["-f", "lavfi", "-i", "testsrc2=size=320x192:rate=10:duration=1,noise=alls=60:allf=t"]
+    sound = ["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1", "-c:a", "ac3", "-streamid"]
+    with clip.open("wb") as joined:
+        for source in (silent, [*large, *sound, "1:257"], [*large, *sound, "1:300"]):
+            command = ["ffmpeg", "-v", "error", *source, "-c:v", "libx264", "-f", "mpegts", "-"]
+            joined.write(subprocess.run(command, stdout=subprocess.PIPE, check=True).stdout)
+    assert video._sound_input(clip, tracks=1)[1] == pytest.approx(8, abs=0.1)
+
+
 @pytest.mark.parametrize(("picture", "seconds", "times"), [("testsrc2=size=64x48:rate=30", 0.5, 12), ("still", 13, 1)])
 def test_the_sound_starts_with_the_picture_whatever_comes_next(
     tmp_path: Path, picture: str, seconds: float, times: int
@@ -299,7 +316,7 @@ def test_probe_leaves_out_the_lost_frames_that_an_mp4_does_not_mark(tmp_path: Pa
 
 
 def test_probe_leaves_out_the_frames_before_the_first_keyframe(tmp_path: Path) -> None:
-    """Check a transport stream that begins between two keyframes, as a recording can."""
+    """Check a transport stream that begins between two keyframes, as a recording can, and an MP4 with all of it."""
     whole, late = tmp_path / "whole.ts", tmp_path / "late.ts"
     source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4"]
     subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "mpeg2video", "-g", "40", str(whole)], check=True)
@@ -307,6 +324,9 @@ def test_probe_leaves_out_the_frames_before_the_first_keyframe(tmp_path: Path) -
     late.write_bytes(data[188 * (len(data) // 188 // 5) :])  # a transport stream is made of packets of 188 bytes
     assert probe(whole).frames == count_frames(whole) == 100
     assert probe(late).frames == _decoded(late) < count_frames(late) < 100
+    copy = tmp_path / "copy.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(late), "-c", "copy", "-copyinkf", str(copy)], check=True)
+    assert probe(copy).frames == _decoded(copy) < count_frames(copy)
 
 
 def test_probe_leaves_out_the_frames_that_an_avi_dropped(tmp_path: Path) -> None:
@@ -652,6 +672,31 @@ def test_probe_counts_the_frames_without_a_time_in_an_mpeg_program_stream(tmp_pa
     assert probe(clip) == VideoInfo(96, 64, 75, "25/1")
 
 
+def test_unknown_times_lie_evenly_between_known_ones() -> None:
+    """Check times with unknown ones at both ends, in a steady stretch, in a pause and where the clock falls back."""
+    unknown = float("nan")
+    times = [unknown, 0, unknown, 2, 3, unknown, 9, 10, unknown, 5, unknown]
+    assert video._evenly(times) == [0, 1, 2, 3, 4, 9, 10, 11, 5]
+    assert video._evenly([unknown]) == []
+
+
+def test_probe_sees_a_pause_and_a_join_between_frames_without_a_time(tmp_path: Path) -> None:
+    """Check H.264 in a VOB with a pause of 20 seconds, and two such recordings joined in one file."""
+    paused, joined = tmp_path / "paused.vob", tmp_path / "joined.vob"
+    encode = ["-fps_mode", "passthrough", "-c:v", "libx264", "-bf", "0"]
+    source = ["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30,setpts='PTS+gte(N,100)*20/TB'", "-frames:v", "200"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(paused)], check=True)
+    with joined.open("wb") as file:
+        for frames in (20, 75):
+            source = ["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=25", "-frames:v", str(frames)]
+            run = subprocess.run(
+                ["ffmpeg", "-v", "error", *source, *encode, "-f", "vob", "-"], stdout=subprocess.PIPE, check=True
+            )
+            file.write(run.stdout)
+    assert probe(paused) == VideoInfo(96, 64, 200, "30/1")
+    assert probe(joined) == VideoInfo(96, 64, 95, "25/1")
+
+
 def test_probe_counts_a_recording_whose_clock_is_behind_that_of_the_one_before(tmp_path: Path) -> None:
     """Check two recordings joined in one transport stream, the second at twice the rate and from an earlier time on."""
     clip = tmp_path / "clip.ts"
@@ -669,6 +714,16 @@ def test_probe_counts_a_recording_whose_clock_is_behind_that_of_the_one_before(t
 def test_frames_without_times_do_not_tell_a_rate() -> None:
     """Check two packets with a time, one of which holds no frame to show, as in VP8."""
     assert video._rate_of([0, 1], [0, 1], Fraction(25), 1) is None
+
+
+def test_probe_gives_an_mkv_that_begins_before_zero_its_rate(tmp_path: Path) -> None:
+    """Check a cut that keeps the times before its start: ffprobe gives none for them, nor for the first keyframe."""
+    full, cut = tmp_path / "full.mp4", tmp_path / "cut.mkv"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4", "-c:v", "libx264", "-g", "25"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, str(full)], check=True)
+    copy = ["-ss", "1.37", "-i", str(full), "-c", "copy", "-avoid_negative_ts", "disabled", str(cut)]
+    subprocess.run(["ffmpeg", "-v", "error", *copy], check=True)
+    assert probe(cut) == VideoInfo(128, 96, 75, "25/1")
 
 
 def test_probe_judges_the_rate_of_a_cut_by_the_frames_it_gives(tmp_path: Path) -> None:

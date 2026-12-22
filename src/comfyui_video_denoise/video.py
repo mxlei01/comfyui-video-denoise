@@ -162,13 +162,15 @@ def _hides_frames(path: str | os.PathLike, *, reordered: bool) -> bool:
 
     An MP4 or MOV that was cut without encoding marks the packets it keeps only for decoding. They come first, or right
     after the first keyframe if the video's frames are ``reordered`` (an open group of pictures, see :func:`_lost`). It
-    hides its last frame if that has no duration. Its count and timing can agree all the same.
+    hides its last frame if that has no duration. Its count and timing can agree all the same. Return True also where
+    the first packet is no keyframe, as in a copy of a recording that begins between two of them.
 
     """
     spans = f"%+#{_START if reordered else 1},999999%"
     entries = ["-read_intervals", spans, "-show_entries", "packet=flags:packet_side_data=", "-of", "csv=p=0"]
     args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
-    return "D" in subprocess.run(args, capture_output=True, text=True, check=False).stdout
+    flags = subprocess.run(args, capture_output=True, text=True, check=False).stdout
+    return "D" in flags or flags.startswith("_")
 
 
 def _frame_rate(
@@ -290,7 +292,7 @@ def _packet_times(path: str | os.PathLike, *, matroska: bool = False) -> tuple[l
     """
     entries = ["-show_entries", "packet=pts_time,dts_time,duration_time,flags:packet_side_data=", "-of", "csv=p=0"]
     args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
-    decoded, shown, lasting, begins = [], [], [], None
+    decoded, shown, lasting, begins = [], [], [], -math.inf
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
         assert process.stdout is not None
         for line in process.stdout:
@@ -298,9 +300,9 @@ def _packet_times(path: str | os.PathLike, *, matroska: bool = False) -> tuple[l
                 continue
             pts, dts, duration = (math.nan if value == "N/A" else float(value) for value in line.split(",")[:3])
             flags = line.split(",")[3]
-            if "K" in flags and begins is None:
+            if "K" in flags and begins == -math.inf:
                 decoded, shown, lasting, begins = [], [], [], pts
-            if "D" in flags or (begins is not None and len(shown) < 2 and pts < begins):
+            if "D" in flags or (len(shown) < 2 and pts < begins):
                 continue
             if not math.isnan(duration):
                 lasting.append(duration)
@@ -310,8 +312,9 @@ def _packet_times(path: str | os.PathLike, *, matroska: bool = False) -> tuple[l
                 shown.append(dts if math.isnan(pts) else pts)
     if matroska or not decoded:
         # Where recordings were joined, put each in order by itself. One starts with a packet that is shown before all
-        # of the last 17: within a recording, H.264 and HEVC store no more than 16 packets too early.
-        starts = [i for i in range(1, len(shown)) if shown[i] < min(shown[max(0, i - 17) : i])]
+        # of the last 17: within a recording, H.264 and HEVC store no more than 16 packets too early. The first 17 tell
+        # nothing: if a file begins before zero, ffprobe gives no time for its first keyframe, which comes before them.
+        starts = [i for i in range(17, len(shown)) if shown[i] < min(shown[i - 17 : i])]
         decoded = [time for a, b in pairwise([0, *starts, len(shown)]) for time in sorted(shown[a:b])]
     elif any(map(math.isnan, decoded)):
         decoded = shown = _evenly(decoded)
@@ -319,11 +322,20 @@ def _packet_times(path: str | os.PathLike, *, matroska: bool = False) -> tuple[l
 
 
 def _evenly(times: Sequence[float]) -> list[float]:
-    """Return the times from the first known one to the last, with the unknown ones (NaN) evenly between the others."""
+    """Return the times from the first known one to the last, with the unknown ones (NaN) evenly between the others.
+
+    If the clock jumps or the video pauses between two known times, the unknown ones follow the first of them at the
+    usual step, so that the jump stays in one place and :func:`_steps` can see it.
+
+    """
     known = [i for i, time in enumerate(times) if not math.isnan(time)]
-    if not known:
-        return []
-    return np.interp(range(known[0], known[-1] + 1), known, [times[i] for i in known]).tolist()
+    steps = [(times[b] - times[a]) / (b - a) for a, b in pairwise(known)]
+    usual = median([step for step in steps if step > 0] or [0])
+    even = []
+    for (a, b), step in zip(pairwise(known), steps, strict=True):
+        apart = usual if step < 0 else min(step, usual)
+        even += [times[a] + apart * i for i in range(b - a)]
+    return [*even, *(times[i] for i in known[-1:])]
 
 
 def _first_times(path: str | os.PathLike) -> list[float]:
@@ -539,7 +551,9 @@ def _sound_input(path: str | os.PathLike, *, tracks: int | None = None) -> tuple
         starts = [float(s["start_time"]) for s in (sounds if jumps else [data["format"]]) if "start_time" in s]
         start, sound, lost = min(starts, default=0.0), None, 0.0
         if jumps:
-            sound, lost = _first_sound(path, kinds["video"][0]["index"], {s["index"] for s in sounds}, float(first))
+            sound, lost = _first_sound(
+                path, kinds["video"][0]["index"], {s["index"] for s in sounds}, float(first), reading
+            )
         # Of a track that it has not read, ffprobe says no sample rate, or that it starts where the file does.
         if all(int(s.get("sample_rate", 0)) for s in sounds) and (sound is None or abs(sound - start) < 1):
             break
@@ -547,7 +561,7 @@ def _sound_input(path: str | os.PathLike, *, tracks: int | None = None) -> tuple
 
 
 def _first_sound(
-    path: str | os.PathLike, picture: int, sounds: Collection[int], first: float
+    path: str | os.PathLike, picture: int, sounds: Collection[int], first: float, reading: Sequence[str]
 ) -> tuple[float | None, float]:
     """Return when the first packet of sound is due by the file's clock, and how many seconds that has lost by then.
 
@@ -560,13 +574,15 @@ def _first_sound(
         picture: the index of its video stream.
         sounds: the indices of the audio streams that are used.
         first: when its first frame is shown, from which on the clock can lose time.
+        reading: how far ffprobe read the file to number its streams, as arguments. In joined recordings, it numbers
+            them by the order in which it finds them.
 
     """
     entries = ["-show_entries", "packet=stream_index,dts_time:packet_side_data=", "-of", "csv=p=0"]
     times: list[float] = []
     sound, before = None, 0
     with subprocess.Popen(
-        ["ffprobe", "-v", "error", *entries, _ffmpeg_name(path)],
+        ["ffprobe", "-v", "error", *reading, *entries, _ffmpeg_name(path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
