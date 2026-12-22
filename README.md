@@ -156,6 +156,9 @@ comfyui-video-denoise --version
   audio packet boundary near the end of the picture. Shorter sound leaves the remaining frames silent.
   OUT is limited-range Rec.709 video with square pixels and without fields. Full-range and BT.601 video is converted.
   Convert HDR video, deinterlace interlaced video and scale video with other pixels (DV, HDV, DVD) yourself first.
+  Give a video that was merged from cuts without encoding a steady rate before you denoise it, for example with
+  `ffmpeg -i merged.mp4 -fps_mode cfr -r 25 -c:v libx264 -crf 10 -c:a copy steady.mp4`: some frames at its joins come
+  at odd times, so its average rate can be far from its own.
   If it is interrupted, run the same command again: it continues after its last complete segment. A rerun with another
   `--radius`, `--sigma`, `--flow-scale`, `--max-frames` or encoder, or after SRC or REF has changed, stops with an
   error that names the setting (`frames` for `--max-frames`) or the file, as its frames would not match the finished
