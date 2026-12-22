@@ -45,16 +45,14 @@ import torch
 from .raft import load_raft
 from .stabilize import FlowModel, check_flow_scale, stabilize_iter
 from .video import (
-    _VIDEO,
     BT709_TAGS,
     NVENC_HEVC,
     SegmentWriter,
     StreamFrames,
     VideoInfo,
     _ffmpeg_name,
-    _picture_start,
-    _reading,
     _same_file,
+    _sound_input,
     check_output,
     count_frames,
     probe,
@@ -456,8 +454,7 @@ def stabilize_video(
     lst = seg_dir / "concat.txt"
     lst.write_bytes(os.fsencode("".join(_join_entry(p, lst) for p in chain)))  # in the encoding of file names
     tmp = _partial(out)
-    reading = _reading(ref)
-    late, jumps = _picture_start(ref, reading=reading)
+    sound, late = _sound_input(ref)
     r = subprocess.run(
         [
             "ffmpeg",
@@ -472,13 +469,11 @@ def stabilize_video(
             _ffmpeg_name(lst),
             # Limit only REF. With -shortest a short audio track also cuts frames from the joined video.
             *(["-t", f"{float(n / Fraction(info.fps)):.6f}"] if max_frames else []),
-            # OUT's picture starts at 0: start the sound as much sooner as REF's first frame is after the file's start.
-            # Where times may jump, ffmpeg takes a step of more than 10 seconds for a jump, this one too.
-            *(["-dts_delta_threshold", f"{10 + late:.0f}"] if late > 9 else []),
-            *(["-itsoffset", f"{-late:.6f}"] if late else []),
-            *reading,
-            "-i",
-            _ffmpeg_name(ref),
+            # OUT's picture starts at 0: start the sound as late as it starts after REF's first frame. Where times may
+            # jump, ffmpeg takes a step of more than 10 seconds for a jump, the one from 0 to the start as well.
+            *(["-dts_delta_threshold", f"{10 + abs(late):.0f}"] if abs(late) > 9 else []),
+            *(["-itsoffset", f"{late:.6f}"] if late else []),
+            *sound,
             "-map",
             "0:v",
             "-map",
@@ -492,9 +487,6 @@ def stabilize_video(
             "-movflags",
             "+faststart",
             _ffmpeg_name(tmp, output=True),
-            # Where times may jump, ffmpeg would start REF at its sound: use its picture as well. Use all of it: a sound
-            # that starts more than 10 seconds after the last packet used is taken for a jump, and moved to that packet.
-            *(["-map", f"1:{_VIDEO}", "-c", "copy", "-f", "null", "-"] if jumps else []),
         ],
         check=False,
     )

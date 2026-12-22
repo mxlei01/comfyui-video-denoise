@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
-from conftest import ShiftRaft, ZeroFlowRaft, ffprobe_streams, needs_ffmpeg, noisy_static
+from conftest import ShiftRaft, ZeroFlowRaft, ffprobe_streams, needs_ffmpeg, noisy_static, tone_starts, two_recordings
 
 import comfyui_video_denoise.stabilize_video as stabilize_video_module
 from comfyui_video_denoise.stabilize import FlowCache, blur, luma, stabilize, stabilize_iter, warp
@@ -327,11 +327,8 @@ def test_the_sound_stays_in_step_where_refs_first_frames_cannot_be_decoded(
         torch_threads=torch.get_num_threads(),
     )
     flash = int((read_frames(out, 0, info.frames, 128, 96).mean(dim=(1, 2, 3)) > 0.5).nonzero()[0]) / 25
-    pcm = ["-map", "0:a", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-f", "f32le", "-"]
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), *pcm], capture_output=True, check=True).stdout
-    onset = int(np.argmax(np.abs(np.frombuffer(raw, np.float32)) > 0.1)) / 48000
     assert flash > 0
-    assert onset == pytest.approx(flash, abs=0.03)
+    assert tone_starts(out) == [pytest.approx(flash, abs=0.03)]
 
 
 @needs_ffmpeg
@@ -360,14 +357,16 @@ def test_a_sound_that_starts_late_in_a_transport_stream_is_copied(tmp_path: Path
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize("late", ["sound", "picture", "slides"])
+@pytest.mark.parametrize(
+    ("late", "codec"), [("sound", "aac"), ("sound", "libopus"), ("picture", "aac"), ("slides", "aac")]
+)
 def test_a_transport_stream_whose_sound_or_picture_comes_much_later_keeps_its_sound_in_step(
-    tmp_path: Path, zero_raft: ZeroFlowRaft, late: str
+    tmp_path: Path, zero_raft: ZeroFlowRaft, late: str, codec: str
 ) -> None:
     """Check 12 seconds between the start of the two, and slides that the file holds after 4 minutes of their sound.
 
     ffmpeg takes a step of more than 10 seconds in the times of such a file for a jump. ffprobe finds no form of a sound
-    that late, and no size of a picture that late.
+    that late, and of an Opus track, whose form is known without its sound, it says that it starts with the file.
 
     """
     ref = tmp_path / "ref.ts"
@@ -376,7 +375,7 @@ def test_a_transport_stream_whose_sound_or_picture_comes_much_later_keeps_its_so
     tone = ["-f", "lavfi", "-i", f"sine=sample_rate=48000:duration={seconds}"]
     delay = ["-itsoffset", "12"]
     inputs = {"sound": [*picture, *delay, *tone], "picture": [*delay, *picture, *tone], "slides": [*picture, *tone]}
-    encode = ["-c:v", "libx264", "-c:a", "aac"]
+    encode = ["-c:v", "libx264", "-c:a", codec]
     subprocess.run(["ffmpeg", "-v", "error", *inputs[late], *encode, str(ref)], check=True)
     out = stabilize_video(
         ref,
@@ -395,17 +394,49 @@ def test_a_transport_stream_whose_sound_or_picture_comes_much_later_keeps_its_so
 
 
 @needs_ffmpeg
-def test_a_sound_that_only_the_second_of_two_recordings_has_starts_with_it(
-    tmp_path: Path, zero_raft: ZeroFlowRaft
+@pytest.mark.parametrize("codec", ["aac", "ac3", "mp2"])
+def test_the_sounds_of_two_recordings_stay_with_their_pictures(
+    tmp_path: Path, zero_raft: ZeroFlowRaft, codec: str
 ) -> None:
-    """Check two recordings joined in one transport stream, the first of them silent, each with times from 0 on."""
+    """Check two short recordings joined in one transport stream, whose packets are mixed where they meet.
+
+    If ffmpeg used REF's picture as well as its sound, it would take the end of the first AC-3 or MP2 sound, which comes
+    after the start of the second picture, for a jump back, and the second sound would be 4 seconds late.
+
+    """
+    ref = tmp_path / "ref.ts"
+    two_recordings(ref, codec)
+    out = stabilize_video(
+        ref,
+        ref,
+        tmp_path / "out.mp4",
+        radius=1,
+        device="cpu",
+        raft=zero_raft,
+        encoder=X265_MAIN10,
+        torch_threads=torch.get_num_threads(),
+    )
+    assert tone_starts(out) == [pytest.approx(1, abs=0.05), pytest.approx(5, abs=0.1)]
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("codec", ["aac", "ac3"])
+def test_a_sound_that_only_the_second_of_two_recordings_has_starts_with_it(
+    tmp_path: Path, zero_raft: ZeroFlowRaft, codec: str
+) -> None:
+    """Check two recordings joined in one transport stream, the first of them silent, each with times from 0 on.
+
+    ffprobe lists the first packet of the second recording's sound before the last one of the first one's picture.
+
+    """
     ref = tmp_path / "ref.ts"
     with ref.open("wb") as joined:
         for name, silent in (("first.ts", True), ("second.ts", False)):
             picture = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=4"]
-            tone = [] if silent else ["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=4", "-c:a", "aac"]
+            tone = [] if silent else ["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=4", "-c:a", codec]
+            encode = ["-c:v", "libx264", "-bf", "0", "-pes_payload_size", "0"]
             part = tmp_path / name
-            subprocess.run(["ffmpeg", "-v", "error", *picture, *tone, "-c:v", "libx264", str(part)], check=True)
+            subprocess.run(["ffmpeg", "-v", "error", *picture, *tone, *encode, str(part)], check=True)
             joined.write(part.read_bytes())
     out = stabilize_video(
         ref,
@@ -421,6 +452,29 @@ def test_a_sound_that_only_the_second_of_two_recordings_has_starts_with_it(
     [sound] = ffprobe_streams(out, "start_time,duration", select="a")
     assert float(sound["start_time"]) == pytest.approx(4, abs=0.05)
     assert float(sound["duration"]) == pytest.approx(4, abs=0.05)
+
+
+@needs_ffmpeg
+def test_a_second_track_that_starts_much_later_keeps_its_place(tmp_path: Path, zero_raft: ZeroFlowRaft) -> None:
+    """Check a transport stream with one sound from the start and another one 12 seconds later."""
+    ref = tmp_path / "ref.ts"
+    picture = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=5:duration=14"]
+    tones = ["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=14"]
+    tones += ["-itsoffset", "12", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"]
+    encode = ["-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-c:a", "aac"]
+    subprocess.run(["ffmpeg", "-v", "error", *picture, *tones, *encode, str(ref)], check=True)
+    out = stabilize_video(
+        ref,
+        ref,
+        tmp_path / "out.mp4",
+        radius=1,
+        device="cpu",
+        raft=zero_raft,
+        encoder=X265_MAIN10,
+        torch_threads=torch.get_num_threads(),
+    )
+    starts = [float(sound["start_time"]) for sound in ffprobe_streams(out, "start_time", select="a")]
+    assert starts == [pytest.approx(0, abs=0.05), pytest.approx(12, abs=0.05)]
 
 
 @pytest.mark.parametrize(("starts", "empty"), [((5, 0, 30), False), ((5, 60, 90), True)])

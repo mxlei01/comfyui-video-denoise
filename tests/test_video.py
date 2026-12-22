@@ -101,7 +101,7 @@ def _late_ts(path: Path, third: list[str], maps: list[str]) -> None:
     subprocess.run([*args, str(path)], check=True)
 
 
-def test_the_picture_starts_with_the_streams_that_are_used(tmp_path: Path) -> None:
+def test_the_sound_starts_with_the_tracks_that_are_used(tmp_path: Path) -> None:
     """Check transport streams with another video or audio track, which starts first: ffmpeg does not start there.
 
     A copy of all sound uses the second audio track too, and then ffmpeg does.
@@ -111,9 +111,29 @@ def test_the_picture_starts_with_the_streams_that_are_used(tmp_path: Path) -> No
     camera, dub = tmp_path / "camera.ts", tmp_path / "dub.ts"
     _late_ts(camera, ["testsrc=size=64x48:rate=25:duration=2"], maps)
     _late_ts(dub, ["sine=frequency=880:sample_rate=48000:duration=2"], maps)
-    assert video._picture_start(camera)[0] == pytest.approx(0, abs=0.05)
-    assert video._picture_start(dub, tracks=1)[0] == pytest.approx(0, abs=0.05)
-    assert video._picture_start(dub)[0] == pytest.approx(0.6, abs=0.05)
+    assert video._sound_input(camera)[1] == pytest.approx(0, abs=0.05)
+    assert video._sound_input(dub, tracks=1)[1] == pytest.approx(0, abs=0.05)
+    assert video._sound_input(dub)[1] == pytest.approx(-0.6, abs=0.05)
+
+
+@pytest.mark.parametrize(("picture", "seconds", "times"), [("testsrc2=size=64x48:rate=30", 0.5, 12), ("still", 13, 1)])
+def test_the_sound_starts_with_the_picture_whatever_comes_next(
+    tmp_path: Path, picture: str, seconds: float, times: int
+) -> None:
+    """Check a transport stream of short clips, and one that begins with a still picture of 12 seconds.
+
+    The first clip's sound is stored behind its picture, near the next clip. The still is to be decoded 12 seconds
+    before it is shown, as the frames after it are reordered.
+
+    """
+    if picture == "still":
+        picture = "testsrc2=size=64x48:rate=25:duration=1,setpts='if(N,PTS+12/TB,0)'"
+    clip, once = tmp_path / "clip.ts", tmp_path / "once.ts"
+    source = ["-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", "sine=sample_rate=48000"]
+    encode = ["-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "aac", "-t", str(seconds)]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(once)], check=True)
+    clip.write_bytes(times * once.read_bytes())
+    assert video._sound_input(clip) == (["-i", str(clip)], pytest.approx(0, abs=0.05))
 
 
 def _crc32_mpeg(data: bytes) -> int:
@@ -126,7 +146,7 @@ def _crc32_mpeg(data: bytes) -> int:
     return crc
 
 
-def test_the_picture_start_of_a_recording_with_a_stream_of_unknown_kind(tmp_path: Path) -> None:
+def test_the_sound_of_a_recording_with_a_stream_of_unknown_kind(tmp_path: Path) -> None:
     """Check a transport stream whose program lists a table of applications, as TV recordings do.
 
     ffprobe names no kind for such a stream. Make it of a subtitle track, by the stream's type in the program map.
@@ -134,8 +154,9 @@ def test_the_picture_start_of_a_recording_with_a_stream_of_unknown_kind(tmp_path
     """
     text, clip = tmp_path / "text.srt", tmp_path / "clip.ts"
     text.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n")
-    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=2", "-i", str(text)]
-    encode = ["-map", "0", "-map", "1", "-c:v", "libx264", "-c:s", "copy"]
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=2"]
+    source += ["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2", "-i", str(text)]
+    encode = ["-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-c:a", "aac", "-c:s", "copy"]
     subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(clip)], check=True)
     data = bytearray(clip.read_bytes())
     for at in range(0, len(data), 188):  # in each packet
@@ -143,13 +164,13 @@ def test_the_picture_start_of_a_recording_with_a_stream_of_unknown_kind(tmp_path
         if pid == 0x1000:  # the program map
             section = at + 5
             end = section + 3 + (int.from_bytes(data[section + 1 : section + 3], "big") & 0x0FFF) - 4
-            data[data.index(b"\x06\xe1\x01", section, end)] = 0x05
+            data[data.index(b"\x06\xe1\x02", section, end)] = 0x05
             data[end : end + 4] = _crc32_mpeg(bytes(data[section:end])).to_bytes(4, "big")
-        elif pid == 0x101:  # the subtitles
+        elif pid == 0x102:  # the subtitles
             data[at + 4 : at + 188] = b"\0" + b"\xff" * 183
     clip.write_bytes(data)
     assert None in [stream.get("codec_type") for stream in ffprobe_streams(clip, "codec_type")]
-    assert video._picture_start(clip) == (pytest.approx(0, abs=0.001), True)
+    assert video._sound_input(clip) == (["-i", str(clip)], pytest.approx(0, abs=0.05))
 
 
 @pytest.mark.parametrize("name", ["broken.flv", "broken.mkv"])
@@ -266,6 +287,17 @@ def test_probe_leaves_out_the_hidden_frames_after_the_first_keyframe(tmp_path: P
     assert len(read_frames(cut, n - 1, 1, 128, 96)) == 1
 
 
+def test_probe_leaves_out_the_lost_frames_that_an_mp4_does_not_mark(tmp_path: Path) -> None:
+    """Check an MP4 that ffmpeg cut from an AVI: it knows no display time for the frames after the first keyframe."""
+    original, cut = tmp_path / "original.avi", tmp_path / "cut.mp4"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=6"]
+    subprocess.run(
+        ["ffmpeg", "-v", "error", *source, "-c:v", "mpeg4", "-g", "50", "-bf", "2", str(original)], check=True
+    )
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(original), "-ss", "2.4", "-c", "copy", str(cut)], check=True)
+    assert probe(cut).frames == _decoded(cut) == count_frames(cut) - 2
+
+
 def test_probe_leaves_out_the_frames_before_the_first_keyframe(tmp_path: Path) -> None:
     """Check a transport stream that begins between two keyframes, as a recording can."""
     whole, late = tmp_path / "whole.ts", tmp_path / "late.ts"
@@ -315,6 +347,21 @@ def test_probe_leaves_out_the_hidden_frames_of_vp8(tmp_path: Path) -> None:
     info = probe(clip)
     assert count_frames(clip) > info.frames == _decoded(clip) == 120
     assert float(Fraction(info.fps)) == pytest.approx(24, rel=0.005)
+
+
+def test_probe_judges_the_rate_of_an_uneven_vp8_video_by_the_frames_it_gives(tmp_path: Path) -> None:
+    """Check a VP8 video that begins between two keyframes: its first 100 packets, at a third of the pace, are lost."""
+    whole, clip = tmp_path / "whole.webm", tmp_path / "clip.webm"
+    uneven = "select='mod(n*n,7)-2',setpts='if(lt(N,200),3*PTS,PTS+560/30/TB)'"  # 5 frames of 7
+    source = ["-f", "lavfi", "-i", f"testsrc2=size=64x48:rate=30,{uneven}", "-frames:v", "400"]
+    encode = ["-fps_mode", "passthrough", "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8"]
+    keyframes = ["-g", "200", "-keyint_min", "200"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, *keyframes, str(whole)], check=True)
+    cut = ["-c", "copy", "-copyinkf", "-bsf:v", "noise=amount=0:drop='lt(n,100)'"]
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(whole), *cut, str(clip)], check=True)
+    info = probe(clip)
+    assert info.frames == _decoded(clip) == 200
+    assert float(Fraction(info.fps)) == pytest.approx(30 * 5 / 7, rel=0.01)
 
 
 @pytest.mark.parametrize("packets_of_a_frame", [1, 2])
@@ -497,6 +544,15 @@ def test_probe_gives_the_base_rate_of_a_steady_clip_with_a_long_last_frame(tmp_p
         ("1/12", "1/60", 12, [5], "1/60"),  # a slow transport stream, whose length ffprobe gets wrong
         ("25/1", "25/1", 4.5, [*[1] * 38, *[4, 0, 0, 0] * 3], "25/1"),  # a live recording: some frames came together
         ("1/1", "0/0", 300000, [1000, 5000, 2000, 4500, 2500], "1/3000"),  # a picture about every hour
+        ("25/1", "0/0", 0, [0, 0, 375] * 5, "1/5"),  # a camera that sends three pictures together, every 15 seconds
+        ("25/1", "10/1", 10, [0], "10/1"),  # all frames at one time
+        (
+            "25/1",
+            "25/1",
+            3.6,
+            [*[1] * 8, -1, 3] * 3,
+            "25/1",
+        ),  # a program stream, some of whose times ffprobe gets wrong
     ],
 )
 def test_frame_rate_looks_at_the_frames_only_where_it_has_to(  # noqa: PLR0913 (one argument for each column)
@@ -505,8 +561,9 @@ def test_frame_rate_looks_at_the_frames_only_where_it_has_to(  # noqa: PLR0913 (
     """Check the rate of 100 frames from ffprobe's two rates, their length and their distances in steps of the base."""
     asked: list[str | os.PathLike] = []
 
-    def packet_times(path: str | os.PathLike) -> tuple[list[float], list[float], list[float]]:
+    def packet_times(path: str | os.PathLike, *, matroska: bool) -> tuple[list[float], list[float], list[float]]:
         """Return the times of frames that are ``steps`` apart, twice over, and record the call."""
+        assert not matroska
         asked.append(path)
         times = [float(tick / Fraction(base)) for tick in itertools.accumulate((steps or []) * 2, initial=0)]
         return times, times, []
@@ -565,17 +622,75 @@ def test_probe_decodes_no_frames_for_the_rate_of_interlaced_frames_in_one_packet
     assert probe(clip) == VideoInfo(128, 96, 50, "25/1")
 
 
-def test_probe_gives_a_short_clip_that_was_written_again_and_again_its_rate(tmp_path: Path) -> None:
-    """Check a transport stream of half a second, 12 times in one file: its times fall back every 15 frames.
+@pytest.mark.parametrize(("name", "frames", "times"), [("clip.ts", 15, 12), ("clip.ts", 5, 3), ("clip.mkv", 120, 2)])
+def test_probe_gives_a_clip_that_was_written_again_and_again_its_rate(
+    tmp_path: Path, name: str, frames: int, times: int
+) -> None:
+    """Check a clip with B-frames, some times over in one file, as ``cat`` joins them: its clock starts again each time.
 
-    They are the file's own all the same, and not wrong ones of ffprobe, which fall back as often (see the slides).
+    A transport stream says when each packet is decoded. An MKV does not, and ffprobe takes when it is shown for that,
+    which falls back at every B-frame.
 
     """
-    once, clip = tmp_path / "once.ts", tmp_path / "clip.ts"
-    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=0.5"]
-    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "libx264", str(once)], check=True)
-    clip.write_bytes(12 * once.read_bytes())
-    assert probe(clip) == VideoInfo(128, 96, 180, "30/1")
+    once, clip = tmp_path / f"once{Path(name).suffix}", tmp_path / name
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30", "-frames:v", str(frames)]
+    encode = ["-c:v", "libx264", "-bf", "3", "-b_strategy", "0"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(once)], check=True)
+    clip.write_bytes(times * once.read_bytes())
+    assert probe(clip) == VideoInfo(128, 96, times * frames, "30/1")
+
+
+@pytest.mark.parametrize("options", [["-bf", "8", "-b_strategy", "0"], ["-bf", "3", "-crf", "45"]])
+def test_probe_counts_the_frames_without_a_time_in_an_mpeg_program_stream(tmp_path: Path, options: list[str]) -> None:
+    """Check H.264 in a VOB, where a packet has a time only if a block of the stream begins with it."""
+    clip = tmp_path / "clip.vob"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=25:duration=3", "-c:v", "libx264", *options]
+    subprocess.run(["ffmpeg", "-v", "error", *source, str(clip)], check=True)
+    entries = ["-select_streams", "v:0", "-show_entries", "packet=pts_time,dts_time", "-of", "csv=p=0"]
+    listed = subprocess.run(["ffprobe", "-v", "error", *entries, str(clip)], capture_output=True, text=True, check=True)
+    assert listed.stdout.count("N/A,N/A") > 50
+    assert probe(clip) == VideoInfo(96, 64, 75, "25/1")
+
+
+def test_probe_counts_a_recording_whose_clock_is_behind_that_of_the_one_before(tmp_path: Path) -> None:
+    """Check two recordings joined in one transport stream, the second at twice the rate and from an earlier time on."""
+    clip = tmp_path / "clip.ts"
+    with clip.open("wb") as joined:
+        for rate, starts in ((15, 20), (30, 0)):
+            part = tmp_path / f"{rate}.ts"
+            source = ["-f", "lavfi", "-i", f"testsrc2=size=128x96:rate={rate}:duration=4", "-c:v", "libx264"]
+            subprocess.run(["ffmpeg", "-v", "error", *source, "-output_ts_offset", str(starts), str(part)], check=True)
+            joined.write(part.read_bytes())
+    info = probe(clip)
+    assert info.frames == 60 + 120
+    assert float(Fraction(info.fps)) == pytest.approx(180 / 8, rel=0.01)
+
+
+def test_frames_without_times_do_not_tell_a_rate() -> None:
+    """Check two packets with a time, one of which holds no frame to show, as in VP8."""
+    assert video._rate_of([0, 1], [0, 1], Fraction(25), 1) is None
+
+
+def test_probe_judges_the_rate_of_a_cut_by_the_frames_it_gives(tmp_path: Path) -> None:
+    """Check an MKV cut whose first six packets need the part before it: ffmpeg stores most of them under one time."""
+    full, cut = tmp_path / "full.mkv", tmp_path / "cut.mkv"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=3", "-f", "lavfi", "-i", "sine=duration=3"]
+    groups = "log-level=error:keyint=25:min-keyint=25:scenecut=0:bframes=8:b-adapt=0"
+    encode = ["-c:v", "libx265", "-x265-params", groups, "-c:a", "aac"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(full)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-ss", "1.2", "-i", str(full), "-c", "copy", str(cut)], check=True)
+    info = probe(cut)
+    assert info.frames == _decoded(cut) == count_frames(cut) - 6
+    assert info.fps == "25/1"
+
+
+def test_probe_gives_an_mkv_whose_frames_share_a_time_their_average_rate(tmp_path: Path) -> None:
+    """Check 100 reordered frames of which 30 came at one time: none of them starts another recording."""
+    clip = tmp_path / "clip.mkv"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25,setpts='if(lt(N,70),min(N,40),N-20)'"]
+    encode = ["-frames:v", "100", "-fps_mode", "passthrough", "-c:v", "libx264", "-bf", "3", "-b_strategy", "0"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(clip)], check=True)
+    assert probe(clip) == VideoInfo(128, 96, 100, "2475/79")  # 99 frames in 79 steps
 
 
 @pytest.mark.parametrize("name", ["slides.mkv", "slides.ts"])
