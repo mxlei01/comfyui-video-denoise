@@ -31,7 +31,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from . import config
-from .video import _ffmpeg_name, check_output, probe
+from .video import _VIDEO, _ffmpeg_name, check_output, probe
 
 # The Rec.709 primaries and transfer, set on the frames of every review: the encoder takes them from there into the
 # stream and the muxer into the container, whatever the inputs were tagged (from ffmpeg 7.1 on, an encode ignores the
@@ -190,8 +190,10 @@ class _Window:
         f = Fraction(fps)
         self.retime = f"settb={f.denominator}/{f.numerator},setpts=N,"
 
-    def source(self, p: Panel) -> tuple[list[str], str]:
-        """Return the input arguments and the filter prefix for panel ``p``: from its first frame on, ``n`` of them.
+    def source(self, i: int, p: Panel) -> tuple[list[str], str]:
+        """Return the input arguments and the start of the filter chain for panel ``p``, the command's input ``i``.
+
+        The chain takes the video's frames from ``p``'s first one on, ``n`` of them.
 
         Raises:
             ValueError: if ``p``'s first frame is past the end of its file, which would leave the panel empty.
@@ -201,11 +203,11 @@ class _Window:
             frames = probe(p.path).frames
             if p.first >= frames:
                 raise ValueError(f"{p.path}: first frame {p.first} is past its last frame, {frames - 1}")
-        pre = ""
+        pre = f"[{i}:{_VIDEO}]"
         if self.n:
-            pre = f"trim=start_frame={p.first}:end_frame={p.first + self.n},"
+            pre += f"trim=start_frame={p.first}:end_frame={p.first + self.n},"
         elif p.first:
-            pre = f"trim=start_frame={p.first},"
+            pre += f"trim=start_frame={p.first},"
         pre += self.retime
         if self.n:
             pre += f"loop=loop={self.loops - 1}:size={self.n}:start=0," + self.retime
@@ -275,7 +277,8 @@ def side_by_side(
     Raises:
         ValueError: if there are fewer than two panels, or if ``out`` is one of the panels' files under any spelling
             ("<out> is one of the inputs, which it would replace"; see
-            :func:`~comfyui_video_denoise.video.check_output`), before anything is read or written.
+            :func:`~comfyui_video_denoise.video.check_output`), before anything is read or written; if ``loops`` is
+            below 1 for an excerpt, before anything is written.
 
     """
     if len(panels) < 2:
@@ -285,9 +288,9 @@ def side_by_side(
     win = _Window(n, loops, fps)
     args, parts = [], []
     for i, p in enumerate(panels):
-        ia, pre = win.source(p)
+        ia, pre = win.source(i, p)
         args += ia
-        parts.append(f"[{i}:v]{pre}{caption(p.label)}[p{i}]")
+        parts.append(f"{pre}{caption(p.label)}[p{i}]")
     k = len(panels)
     boxes = ",".join(f"drawbox=x={j * width - 2}:y=0:w=4:h={height}:color=white@0.9:t=fill" for j in range(1, k))
     fc = ";".join(parts) + ";" + "".join(f"[p{i}]" for i in range(k)) + f"hstack=inputs={k}:shortest=1,{boxes}[v]"
@@ -318,16 +321,16 @@ def ab(
     Raises:
         ValueError: if ``out`` is the file of ``first`` or of ``second`` under any spelling ("<out> is one of the
             inputs, which it would replace"; see :func:`~comfyui_video_denoise.video.check_output`), before anything is
-            read or written.
+            read or written; if ``loops`` is below 1 for an excerpt, before anything is written.
 
     """
     check_output(out, [first.path, second.path])
     fps = _rate(fps, first)
     win = _Window(n, loops, fps)
-    (ia, pa), (ib, pb) = win.source(first), win.source(second)
+    (ia, pa), (ib, pb) = win.source(0, first), win.source(1, second)
     sound = win.sound(first)
     if sound is None:
-        fc = f"[0:v]{pa}{caption(first.label)}[a];[1:v]{pb}{caption(second.label)}[b];[a][b]concat=n=2:v=1:a=0[v]"
+        fc = f"{pa}{caption(first.label)}[a];{pb}{caption(second.label)}[b];[a][b]concat=n=2:v=1:a=0[v]"
         _ff([*ia, *ib, *_picture(fc), "-an", *_encoder(fps)], out)
     else:
         played = _played([first, second])
@@ -336,7 +339,7 @@ def ab(
         else:  # each clip's sound ends with its picture, so that the next clip follows at once
             sounds = f"[0:a]{sound}asplit=2[c0][c1];[c0]{win.end(played[0])}[s0];[c1]{win.end(played[1])}[s1]"
         fc = (
-            f"[0:v]{pa}{caption(first.label)}[a];[1:v]{pb}{caption(second.label)}[b];"
+            f"{pa}{caption(first.label)}[a];{pb}{caption(second.label)}[b];"
             f"{sounds};[a][s0][b][s1]concat=n=2:v=1:a=1[v][au]"
         )
         _ff([*ia, *ib, *_picture(fc), "-map", "[au]", *_encoder(fps), *AUDIO], out)
@@ -373,7 +376,7 @@ def split(
     Raises:
         ValueError: if ``out`` is the file of ``first`` or of ``second`` under any spelling ("<out> is one of the
             inputs, which it would replace"; see :func:`~comfyui_video_denoise.video.check_output`), before anything is
-            read or written.
+            read or written; if ``loops`` is below 1 for an excerpt, before anything is written.
 
     """
     check_output(out, [first.path, second.path])
@@ -381,9 +384,9 @@ def split(
         x = width // 4 * 2  # the middle, on an even column: 4:2:0 video needs even widths
     fps = _rate(fps, first)
     win = _Window(n, loops, fps)
-    (ia, pa), (ib, pb) = win.source(first), win.source(second)
+    (ia, pa), (ib, pb) = win.source(0, first), win.source(1, second)
     fc = (
-        f"[0:v]{pa}crop={x}:{height}:0:0[l];[1:v]{pb}crop={width - x}:{height}:{x}:0[r];[l][r]hstack=inputs=2,"
+        f"{pa}crop={x}:{height}:0:0[l];{pb}crop={width - x}:{height}:{x}:0[r];[l][r]hstack=inputs=2,"
         f"drawbox=x={x - 2}:y=0:w=4:h={height}:color=white@0.9:t=fill,{caption(first.label)},"
         f"{caption(second.label, x='w-text_w-14')}[v]"
     )
@@ -417,7 +420,7 @@ def grid(
     Raises:
         ValueError: if there is no panel, or if ``out`` is one of the panels' files under any spelling ("<out> is one
             of the inputs, which it would replace"; see :func:`~comfyui_video_denoise.video.check_output`), before
-            anything is read or written.
+            anything is read or written; if ``loops`` is below 1 for an excerpt, before anything is written.
 
     """
     if not panels:
@@ -432,9 +435,9 @@ def grid(
     w, h, x, y = crop
     args, parts = [], []
     for i, p in enumerate(panels):
-        ia, pre = win.source(p)
+        ia, pre = win.source(i, p)
         args += ia
-        parts.append(f"[{i}:v]{pre}crop={w}:{h}:{x}:{y},{caption(p.label, size=26)}[p{i}]")
+        parts.append(f"{pre}crop={w}:{h}:{x}:{y},{caption(p.label, size=26)}[p{i}]")
     k = len(panels)
     while k % cols:
         parts.append(f"color=black:s={w}x{h}:r={fps}[p{k}]")

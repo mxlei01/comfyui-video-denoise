@@ -172,18 +172,28 @@ def test_cache_name_changes_with_the_window_and_the_file(tmp_path: Path, monkeyp
     with monkeypatch.context() as m:
         m.setattr(metrics, "_CACHE_FORMAT", metrics._CACHE_FORMAT + 1)
         assert cache_name(Source(clip), 6) not in names
-    replacement = tmp_path / "replacement.mov"
-    replacement.write_bytes(b"1" * 10)
-    shutil.copystat(clip, replacement)  # same size and modification time, different file
-    replacement.replace(clip)
+    stat = Path.stat
+
+    def mounted_again(path: Path, *, follow_symlinks: bool = True) -> types.SimpleNamespace:
+        """Return the file's state with the device and inode numbers that another mount of its disk could give it."""
+        s = stat(path, follow_symlinks=follow_symlinks)
+        return types.SimpleNamespace(
+            st_dev=s.st_dev + 1, st_ino=s.st_ino + 1, st_size=s.st_size, st_mtime_ns=s.st_mtime_ns, st_mode=s.st_mode
+        )
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "stat", mounted_again)
+        assert cache_name(Source(clip), 6) in names
+    os.utime(clip, ns=(0, 0))  # as an older video of the same size copied over it with its times
     assert cache_name(Source(clip), 6) not in names
     names.add(cache_name(Source(clip), 6))
     clip.write_bytes(b"0" * 11)
     assert cache_name(Source(clip), 6) not in names
 
 
-def test_evaluate_redecodes_a_same_size_copy_with_an_old_timestamp(tmp_path: Path) -> None:
-    """Check that copying a video over another of the same size and modification time invalidates the old luma."""
+@pytest.mark.parametrize("move", [False, True], ids=["copied", "moved"])
+def test_evaluate_redecodes_a_same_size_copy_with_an_old_timestamp(tmp_path: Path, move: bool) -> None:
+    """Check that a video copied or moved over another of the same size and modification time is decoded again."""
     base, version = tmp_path / "base.avi", tmp_path / "version.avi"
     for path, colour in ((base, "black"), (version, "white")):
         video = ["-f", "lavfi", "-i", f"color=c={colour}:s=128x96:r=25", "-frames:v", "4"]
@@ -191,6 +201,7 @@ def test_evaluate_redecodes_a_same_size_copy_with_an_old_timestamp(tmp_path: Pat
     shutil.copystat(base, version)
     assert base.stat().st_size == version.stat().st_size
     sources = {"base": Source(base), "version": Source(version)}
+    copy = Path(shutil.copy2(base, tmp_path / "copy.avi"))  # made before the caches
 
     def drift() -> float:
         """Measure the version against the base using the same cache directory on both runs."""
@@ -198,7 +209,10 @@ def test_evaluate_redecodes_a_same_size_copy_with_an_old_timestamp(tmp_path: Pat
         return res["summary"]["version"]["all"]["drift"]
 
     assert drift() > 200
-    shutil.copy2(base, version)  # keep the original timestamp, older than the cache
+    if move:
+        copy.replace(version)
+    else:
+        shutil.copy2(copy, version)  # keep the original timestamp, older than the cache
     assert drift() == 0
 
 

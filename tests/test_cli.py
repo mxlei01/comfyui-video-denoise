@@ -793,6 +793,8 @@ _MAPS = np.zeros((12, 4, 4), np.uint8)  # a map for each frame of the 12-frame s
             "the Hd array in maps.npz has shape (12, 0, 4). Each map needs a positive height and width",
         ),
         ("identity", {"Hd": np.zeros((12, 4, 0), np.uint8)}, "the Hd array in maps.npz has shape (12, 4, 0)"),
+        ("evaluate", {"P": _MAPS > 0, "Hd": _MAPS}, "the P array in maps.npz holds bool, not numbers from 0 to 255"),
+        ("identity", {"Hd": _MAPS > 0}, "the Hd array in maps.npz holds bool, not numbers from 0 to 255"),
     ],
     ids=[
         "evaluate-no-P",
@@ -805,6 +807,8 @@ _MAPS = np.zeros((12, 4, 4), np.uint8)  # a map for each frame of the 12-frame s
         "identity-a-row-per-frame",
         "evaluate-zero-height",
         "identity-zero-width",
+        "evaluate-a-mask-of-booleans",
+        "identity-a-mask-of-booleans",
     ],
 )
 def test_evaluate_and_identity_refuse_a_region_file_without_the_maps(
@@ -1745,6 +1749,24 @@ def test_evaluate_measures_a_file_named_file_colon_name_as_that_file(
         assert results(version) == expected
     named, copy = (metrics_module.cache_name(Source(Path(name), 0), 6) for name in ("file:clean.mov", "copy.mov"))
     assert np.array_equal(np.load(Path("cache", named)), np.load(Path("cache", copy)))  # the file's own luma
+
+
+@needs_ffmpeg
+def test_evaluate_takes_ffmpegs_spelling_of_a_file(
+    tmp_path: Path, two_versions: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that evaluate measures ``file:clean.mov``, where nothing is named so, as clean.mov, and finds its cache."""
+    monkeypatch.chdir(tmp_path)  # where the two versions are
+
+    def results(version: str) -> str:
+        """Return evaluate's JSON for base.mov and ``version``, labelled new."""
+        main(["evaluate", "--workers", "1", "--cache", "cache", "--json", "res.json", "base.mov", f"new={version}"])
+        return Path("res.json").read_text()
+
+    expected = results("clean.mov")
+    caches = {p.name: p.stat().st_mtime_ns for p in Path("cache").iterdir()}
+    assert results("file:clean.mov") == expected
+    assert {p.name: p.stat().st_mtime_ns for p in Path("cache").iterdir()} == caches
 
 
 @needs_ffmpeg

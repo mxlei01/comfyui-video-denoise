@@ -178,6 +178,71 @@ def with_tone(src: str | os.PathLike, dst: Path, codec: str) -> Path:
     return dst
 
 
+def field_coded_h264(frames: int) -> bytes:
+    """Return ``frames`` pictures of 32x32 at 25 a second as H.264 coded in fields, as many camcorders record it.
+
+    No encoder in ffmpeg writes such video. Each field is a packet of its own, with two raw macroblocks (I_PCM).
+
+    """
+
+    def bits(count: int, value: int) -> str:
+        """Return ``value`` in ``count`` binary digits."""
+        return f"{value:0{count}b}"
+
+    def ue(value: int) -> str:
+        """Return ``value`` in H.264's code for numbers of any size (Exp-Golomb)."""
+        digits = f"{value + 1:b}"
+        return "0" * (len(digits) - 1) + digits
+
+    def unit(head: int, data: bytes) -> bytes:
+        """Return a NAL unit, with the bytes put in that keep a start code from occurring inside it."""
+        return b"\0\0\0\1" + bytes([head]) + re.sub(rb"\0\0(?=[\0-\3])", b"\0\0\3", data)
+
+    def packed(digits: str, *, end: bool = False) -> bytes:
+        """Return binary digits as bytes, filled up with zeros, after the closing 1 if they ``end`` a unit."""
+        digits += "1" * end
+        digits += "0" * (-len(digits) % 8)
+        return int(digits, 2).to_bytes(len(digits) // 8)
+
+    size = ue(1) + ue(0)  # two macroblocks wide and one high in each field
+    timing = "1" + bits(32, 1) + bits(32, 50) + "1"  # 50 fields a second
+    sequence = bits(24, 0x4D001E) + ue(0) * 3 + ue(4) + ue(1) + "0" + size + "0010" + "1" + "0000" + timing + "0000"
+    picture = ue(0) * 2 + "00" + ue(0) * 3 + "000" + ue(0) * 3 + "100"
+    stream = unit(0x67, packed(sequence, end=True)) + unit(0x68, packed(picture, end=True))
+    for i in range(2 * frames):  # the fields, top and bottom in turn
+        first = i == 0
+        header = ue(0) + ue(7) + ue(0) + bits(4, i // 2 % 16) + "1" + bits(1, i % 2) + ue(0) * first
+        header += bits(8, i % 256) + "0" * (1 + first) + ue(0) + ue(1)
+        luma = bytes([64 + i // 2 % 128]) * 256
+        blocks = packed(header + ue(25)) + luma + b"\x80" * 128 + packed(ue(25)) + luma + b"\x80" * 128
+        stream += unit(9, b"\x10") + unit(0x65 if first else 0x41, blocks + b"\x80")
+    return stream
+
+
+def cover_first(clip: Path, cover: Path) -> None:
+    """Give the MP4 ``clip`` a cover picture that is stored in front of its tracks, as some programs store it.
+
+    ffmpeg writes the tags, which hold the cover, behind the tracks: move them. The file's length and the place of its
+    samples stay the same.
+
+    """
+    made = clip.with_name("made.mp4")
+    inputs = ["-i", str(clip), "-i", str(cover), "-map", "0", "-map", "1"]
+    attach = ["-c", "copy", "-disposition:v:1", "attached_pic"]
+    subprocess.run(["ffmpeg", "-v", "error", *inputs, *attach, str(made)], check=True)
+    data = made.read_bytes()
+    start = data.index(b"moov") - 4
+    end = start + int.from_bytes(data[start : start + 4])
+    boxes, at = [], start + 8
+    while at < end:
+        size = int.from_bytes(data[at : at + 4])
+        boxes.append(data[at : at + size])
+        at += size
+    boxes.sort(key=lambda box: {b"mvhd": 0, b"udta": 1}.get(box[4:8], 2))
+    clip.write_bytes(data[: start + 8] + b"".join(boxes) + data[end:])
+    made.unlink()
+
+
 class ZeroFlowRaft:
     """Stands in for RAFT: zero motion everywhere (a static camera), so tests run on the CPU without weights."""
 

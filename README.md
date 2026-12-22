@@ -24,9 +24,9 @@ Requirements:
   package: PyTorch publishes no macOS x86_64 wheels for torch 2.4 or newer. Windows is untested, and `evaluate` cannot
   run there: it measures in processes started from a fork server, which Windows lacks.
 - ffmpeg and ffprobe 5.1 or newer on the `PATH` for everything that reads or writes video files: the readers use
-  `-fps_mode`, which 5.1 added. The package is tested with ffmpeg 6.1, 7.1 and 8.1. Without them, `stabilize`,
-  `evaluate`, `identity` and `review` stop with a usage error that names what is missing. The ComfyUI node works on
-  ComfyUI's frames and needs neither.
+  `-fps_mode`, which 5.1 added. The package is tested with ffmpeg 6.1, 7.1, 8.1 and 9.0 (7.1 and 9.0 next to ffprobe
+  8.1). Without them, `stabilize`, `evaluate`, `identity` and `review` stop with a usage error that names what is
+  missing. The ComfyUI node works on ComfyUI's frames and needs neither.
 - For the review videos, which caption every panel and are H.264: ffmpeg's `drawtext` filter and `libx264` encoder,
   which some builds leave out (`ffmpeg -filters` and `ffmpeg -encoders` list them when they are there), and a font file.
   Set `COMFYUI_VIDEO_DENOISE_FONT` to the font path if the default DejaVu Sans Bold is unavailable. Without a file at
@@ -149,9 +149,12 @@ comfyui-video-denoise --version
   which ffmpeg reads line by line, could not name them), and be neither SRC nor REF under any spelling (`./graded.mp4`
   is `graded.mp4`, and so is `file:graded.mp4`, ffmpeg's spelling of it where nothing is named so), and SRC and REF must
   have one frame size and length; otherwise the command stops with a usage error before it reads a frame.
-  The frames are written at one steady rate, SRC's, and REF's sound is copied as it is, so after a gap in REF's
-  timestamps the picture runs ahead of the sound. With `--max-frames N` above zero, longer sound is cut at an audio
-  packet boundary near the end of the picture. Shorter sound leaves the remaining frames silent.
+  The frames are written at one steady rate, SRC's (its average rate if they come unevenly, as in many recordings of
+  phones and screens), and REF's sound is copied as it is, so after a gap in REF's timestamps the picture runs ahead of
+  the sound. With `--max-frames N` above zero, longer sound is cut at an audio packet boundary near the end of the
+  picture. Shorter sound leaves the remaining frames silent.
+  OUT is Rec.709 video with square pixels and without fields, and nothing is converted to that: convert HDR video,
+  deinterlace interlaced video and scale video with other pixels (DV, HDV, DVD) first.
   If it is interrupted, run the same command again: it continues after its last complete segment. A rerun with another
   `--radius`, `--sigma`, `--flow-scale`, `--max-frames` or encoder, or after SRC or REF has changed, stops with an
   error that names the setting (`frames` for `--max-frames`) or the file, as its frames would not match the finished
@@ -181,10 +184,13 @@ comfyui-video-denoise --version
   compared window starts in that file. For example, `graded.mov@120 excerpt.mov --frames 60` compares frames 120-179
   of a full-length original with a 60-frame excerpt. A spec that names an existing file, with or without its
   `@FIRST`, is a path, even if the name contains `=`.
-- **Video tracks and frame counts.** The commands use the first video track even when another track is marked as
-  the default. Frame numbers start at zero in display order. When the container gives no count, the first packet
-  is marked for discard, or the timing disagrees with the count, ffprobe reads the packet flags through to the
-  end of the file. This excludes frames kept only for decoding a cut that starts between keyframes.
+- **Video tracks and frame counts:** the commands use the first video track even when another track is marked as the
+  default; a cover picture does not count as one. Frame numbers start at zero in display order. The frames counted are
+  the ones that ffmpeg gives. They leave out those that a cut keeps only for decoding, those at the start of a cut or a
+  recording that need the part before it, an AVI's dropped frames and VP8's hidden ones. Where the container gives no
+  count, or one that may hold such frames, ffprobe reads the whole file to count them, and decodes its first packets, or
+  all of them for VP8 and for video coded in fields. A file that broke off or is damaged can give fewer frames than are
+  counted; the commands then stop with an error.
 - **File names:** a file whose name ffmpeg and ffprobe would read as an option or a protocol reaches them as that file.
   A relative name that starts with `-`, such as `-clip.mov`, goes after `--`, which ends the options
   (`comfyui-video-denoise evaluate --frames 60 -- graded.mov -clip.mov`), or is written `./-clip.mov`; both work, and so
@@ -215,11 +221,20 @@ comfyui-video-denoise --version
   that is missing, is not an `.npz` file or lacks an array or a map the window needs, a `--json` file that could not
   be written (its folder is missing or read-only, or the name is a folder's or a read-only file's) or that is one of
   the videos or the `--regions` file under any spelling, or an option value out of range stops the command before it
-  decodes anything, with a usage error that names the video, the file or the option. Every region map needs a
-  positive height and width.
-- **Decode cache.** `evaluate` uses a separate cache for each file and frame window. It checks file identity,
-  size, modification time and change time so copying an older video over a file can invalidate its cached frames.
-  The first run after upgrading from 0.1.0 rebuilds the requested windows. Old cache files stay on disk.
+  decodes anything, with a usage error that names the video, the file or the option.
+- **Region maps:** `--regions` names an `.npz` file with the arrays `P` (person) and `Hd` (head), of which `identity`
+  reads only `Hd`. Each holds one map per frame of the clip, shape (frames, height, width), of a height and width of at
+  least 1, with numbers from 0 (outside) to 255 (inside). A mask of booleans is refused. One of 0 and 1 is not, but
+  reads as empty: `evaluate` then gives `nan` for the body, the head and the face, and `identity` finds no face.
+  `identity` also skips a frame whose head covers fewer than 50 pixels of its map. The window's first map is number
+  `--region-first` (default 0), whatever `@FIRST` is: for a window that starts at frame 120 of the clip, give
+  `--region-first 120`.
+- **Decode cache of `evaluate`:** the decoded luma of each video and window goes into a file of its own in the cache
+  folder (`--cache`, or see Configuration below), 2 bytes per pixel per frame (about 2.3 GiB for 600 frames of
+  1920x1080), and is used again as long as the video's file is unchanged. Any change has it decoded again, a copy of an
+  older video over it included, and so has a change of its metadata alone, such as its permissions or a file manager's
+  tag. Finished cache files are never deleted, neither those of a video's earlier versions nor those of earlier
+  releases, which later ones may not read: empty the folder when it grows too large.
 - **Measuring processes in `evaluate`:** `--workers N` sets them. The default is a quarter of the CPUs the command
   may use (all of them, or the ones `taskset` allows), at most 48. If they cannot start, as when the arrays in the
   `--regions` file are corrupt or cut off (the checks before decoding read only their headers), the command stops
@@ -241,7 +256,8 @@ comfyui-video-denoise --version
   exists and takes new files, and not be one of the videos under any spelling; otherwise the command stops with a
   usage error before it reads a video. Labels are only captions here and may repeat.
 
-`comfyui-video-denoise --help` and `comfyui-video-denoise <command> --help` list every option.
+`comfyui-video-denoise --help` and `comfyui-video-denoise <command> --help` list every option. The known limits are
+listed in [issue #1](https://github.com/mxlei01/comfyui-video-denoise/issues/1).
 
 ## Python API
 

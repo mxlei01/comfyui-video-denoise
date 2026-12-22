@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import subprocess
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -89,6 +90,18 @@ TO_P010 = f"scale=out_color_matrix=bt709:out_range=tv,format=p010le,{TAG_BT709}"
 # Longest select expression one ffmpeg call gets: Linux takes at most 128 KiB in one argument.
 MAX_SELECT = 100_000
 
+# The stream that every reader and ffprobe take: the first video stream that is not a picture attached to the file.
+# Cover art can be stored before the video, and "v:0" would take it for the video.
+_VIDEO = "V:0"
+
+# For the readers, which check that they got every frame they asked for. ffmpeg decodes on past the last of them while
+# it writes. Where most of what it tries there is damaged, ffmpeg 5.1 and 8.1 on would exit with status 69 all the same.
+_ANY_ERROR_RATE = ("-max_error_rate", "1")
+
+# How many packets, from a file's first keyframe on, probe decodes to find those that give no frame. The frames that
+# need a picture from before a cut follow that keyframe directly, and H.264 and HEVC allow no more than 16 of them.
+_START = 32
+
 
 @dataclass(frozen=True)
 class VideoInfo:
@@ -118,14 +131,60 @@ def _reported_frames(stream: dict[str, Any]) -> int | None:
     return frames
 
 
+def _hides_its_end(path: str | os.PathLike) -> bool:
+    """Return whether the video's last group of pictures has a packet marked for discard.
+
+    An MP4 or MOV hides its last frame if that has no duration, and its count and timing agree all the same.
+
+    """
+    entries = ["-read_intervals", "999999%", "-show_entries", "packet=flags:packet_side_data=", "-of", "csv=p=0"]
+    args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
+    return "D" in subprocess.run(args, capture_output=True, text=True, check=False).stdout
+
+
+def _frame_rate(path: str | os.PathLike, stream: dict[str, Any], *, fields: bool = False) -> str:
+    """Return the video's base rate, the lowest that fits the time of every frame, or a lower one that fits it better.
+
+    Where frames come unevenly, as in many recordings of phones and screens, the base rate can be that of the stream's
+    clock, such as 90000 a second. With H.264 coded in fields, it can be the rate of the fields. So if the average is
+    far lower, or the video may be coded in ``fields``, look at the first frames. If nearly all of them are the same
+    number of the base rate's steps apart, the rate follows from that: a gap or a long last frame has lowered the
+    average. Otherwise take the average if it is far lower.
+
+    """
+    base, average = stream["r_frame_rate"], stream.get("avg_frame_rate", "0/0")
+    if "0" in (base.partition("/")[2], average.partition("/")[0]):  # one of them is not known
+        return base
+    far_lower = Fraction(base) >= Fraction(3, 2) * Fraction(average)
+    if far_lower or fields:
+        steps = Counter(round((b - a) * float(Fraction(base))) for a, b in pairwise(_first_times(path)))
+        step, times = steps.most_common(1)[0] if steps else (0, 0)
+        if step > 0 and times > 0.9 * steps.total():
+            rate = Fraction(base) / step
+            return f"{rate.numerator}/{rate.denominator}"
+    return average if far_lower else base
+
+
+def _first_times(path: str | os.PathLike) -> list[float]:
+    """Return the times, in seconds, of the frames that the video's first packets give, in display order."""
+    entries = ["-read_intervals", "%+#250", "-show_entries", "frame=best_effort_timestamp_time", "-of", "json"]
+    args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
+    data = json.loads(subprocess.run(args, capture_output=True, text=True, check=False).stdout or "{}")
+    times = (frame.get("best_effort_timestamp_time") for frame in data.get("frames", []))
+    return [float(time) for time in times if time is not None]
+
+
 def probe(path: str | os.PathLike) -> VideoInfo:
     """Read the first video stream's size, frame count and frame rate.
 
     The size is the one ffmpeg decodes to: width and height are swapped for a stream rotated by 90 or 270 degrees,
     as ffmpeg turns its frames upright.
 
-    Count packets if the container's count is missing, disagrees with the timing or includes preroll. A cut
-    copied from between keyframes can keep earlier packets for decoding without displaying their frames.
+    Count packets if the container's count is missing, disagrees with the timing or holds more than the frames shown. A
+    cut copied from between keyframes can keep earlier packets for decoding without displaying their frames. Leave out
+    the packets that give no frame (see :func:`_frames_given`).
+
+    The rate is the stream's base rate, or a lower one where its frames come unevenly (see :func:`_frame_rate`).
 
     Raises:
         ValueError: "ffprobe cannot read <path>: <reason>", with ffprobe's reason (such as "No such file or
@@ -140,12 +199,12 @@ def probe(path: str | os.PathLike) -> VideoInfo:
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            _VIDEO,
             "-read_intervals",
             "%+#1",
             "-show_entries",
             "stream=width,height,nb_frames,r_frame_rate,avg_frame_rate,time_base,duration_ts"
-            ":stream_side_data=rotation:packet=flags",
+            ",codec_name,field_order:stream_side_data=rotation:packet=flags:format=format_name",
             "-of",
             "json",
             name,
@@ -162,14 +221,22 @@ def probe(path: str | os.PathLike) -> VideoInfo:
     if not streams:
         raise ValueError(f"{path} has no video stream")
     s = streams[0]
-    preroll = any("D" in packet["flags"] for packet in data.get("packets", []))
-    frames = None if preroll else _reported_frames(s)
-    if frames is None:
-        frames = count_frames(path)
+    fields = s.get("codec_name") == "h264" and s.get("field_order") != "progressive"
+    # A count that may hold more than the frames shown: with preroll, with an AVI's dropped frames, which it stores as
+    # empty chunks, with VP8's hidden frames, and with a packet for each field.
+    too_many = (
+        any("D" in packet["flags"] for packet in data.get("packets", []))
+        or data["format"]["format_name"] == "avi"
+        or s.get("codec_name") == "vp8"
+        or fields
+    )
+    frames = None if too_many else _reported_frames(s)
+    if frames is None or _hides_its_end(path):
+        frames = _frames_given(path, hidden=s.get("codec_name") == "vp8")
     width, height = int(s["width"]), int(s["height"])
     if any(round(d.get("rotation", 0)) % 180 == 90 for d in s.get("side_data_list", [])):
         width, height = height, width
-    return VideoInfo(width, height, frames, s["r_frame_rate"])
+    return VideoInfo(width, height, frames, _frame_rate(path, s, fields=fields))
 
 
 def count_frames(path: str | os.PathLike) -> int:
@@ -177,15 +244,63 @@ def count_frames(path: str | os.PathLike) -> int:
 
     Read only packet flags, so a transport stream's program listing and rotation side data cannot add fields or
     duplicate a count. This also excludes packets marked for discard (D) without decoding a whole video just to
-    verify a join. Stream the flags to keep memory use independent of the file's length.
+    verify a join. Stream the flags to keep memory use independent of the file's length. A cut can begin with packets
+    that cannot be decoded, which this counts and :func:`probe` leaves out.
 
     """
+    return _shown_packets(path)[0]
+
+
+def _shown_packets(path: str | os.PathLike) -> tuple[int, int]:
+    """Return :func:`count_frames`' count, and how many packets of any kind come before the first keyframe."""
     entries = ["-show_entries", "packet=flags:packet_side_data=", "-of", "default=nw=1:nk=1"]
-    args = ["ffprobe", "-v", "error", "-select_streams", "v:0", *entries, _ffmpeg_name(path)]
+    args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
+    shown = before = 0
+    keyframe = False
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         assert process.stdout is not None
-        frames = sum(1 for flags in process.stdout if b"D" not in flags)
-    return frames if not process.returncode and frames else -1
+        for flags in process.stdout:
+            keyframe = keyframe or b"K" in flags
+            before += not keyframe
+            shown += b"D" not in flags
+    if process.returncode or not shown:
+        return -1, 0
+    return shown, before if keyframe else 0
+
+
+def _frames_given(path: str | os.PathLike, *, hidden: bool = False) -> int:
+    """Count the frames that ffmpeg gives for the video, decoding as little of it as that takes (-1 if ffprobe cannot).
+
+    Read the flags of all packets, but decode only the start. Decode the whole file where packets give no frame after
+    the start as well, or where ``hidden`` ones can come anywhere.
+
+    """
+    shown, before = _shown_packets(path)
+    if shown < 0:
+        return shown
+    lost = _lost(path, before + 2 * _START)
+    if hidden or (lost and lost != _lost(path, before + _START)):
+        lost = _lost(path)
+    return shown - lost
+
+
+def _lost(path: str | os.PathLike, packets: int | None = None) -> int:
+    """Return how many packets for display give no frame, among the video's first ``packets`` or all of them.
+
+    A stream that was cut without encoding begins at a keyframe, but the frames right after it in the file can come
+    before it in display order and need a picture from before the cut (an open group of pictures, as x265 makes them by
+    default). A recording can begin between two keyframes. ffmpeg drops such frames. An MP4 or MOV cut marks them for
+    discard; other containers do not. H.264 coded in fields has two packets for a frame, and VP8 packets with a hidden
+    frame. Where nothing can be decoded, return 0: reading the file then says what is wrong.
+
+    """
+    span = ["-read_intervals", f"%+#{packets}"] if packets else []
+    entries = ["-show_entries", "stream=nb_read_frames:packet=flags:packet_side_data=", "-of", "json"]
+    args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *span, "-count_frames", *entries, _ffmpeg_name(path)]
+    data = json.loads(subprocess.run(args, capture_output=True, text=True, check=False).stdout or "{}")
+    shown = sum("D" not in packet["flags"] for packet in data.get("packets", []))
+    decoded = sum(int(stream.get("nb_read_frames", 0)) for stream in data.get("streams", []))
+    return shown - decoded if 0 < decoded < shown else 0
 
 
 def ffmpeg_has(kind: str, name: str) -> bool:
@@ -206,7 +321,7 @@ def ffmpeg_has(kind: str, name: str) -> bool:
 
 
 # What libavformat reads as a protocol at the start of a name, instead of a file (url_find_protocol and URL_SCHEME_CHARS
-# in libavformat/avio.c, the same from FFmpeg 5.1 to 8.1): a colon after nothing but letters, digits, "+", "-" and ".",
+# in libavformat/avio.c, the same from FFmpeg 5.1 to 9.1): a colon after nothing but letters, digits, "+", "-" and ".",
 # or after nothing at all, as in "clip1:final.mov", ":clip.mov" or "clip:1/final.mov" (in a folder "clip:1"); or
 # "subfile," with a colon anywhere after it.
 _PROTOCOL = re.compile(r"[A-Za-z0-9+.-]*:|subfile,.*:", re.DOTALL)
@@ -293,9 +408,9 @@ def read_frames(path: str | os.PathLike, first: int, n: int, width: int, height:
     import torch
 
     vf = f"trim=start_frame={first}:end_frame={first + n},setpts=PTS-STARTPTS"
-    output = ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-"]
+    output = [*_ANY_ERROR_RATE, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-"]
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", _ffmpeg_name(path), "-map", "0:v:0", "-vf", vf, *output],
+        ["ffmpeg", "-v", "error", "-i", _ffmpeg_name(path), "-map", f"0:{_VIDEO}", "-vf", vf, *output],
         capture_output=True,
         check=True,
     ).stdout
@@ -375,7 +490,8 @@ def read_rgb8(path: str | os.PathLike, frames: Sequence[int], width: int, height
                 "-i",
                 _ffmpeg_name(path),
                 "-map",
-                "0:v:0",
+                f"0:{_VIDEO}",
+                *_ANY_ERROR_RATE,
                 "-vf",
                 f"select='{'+'.join(chunk)}'",
                 "-fps_mode",
@@ -557,7 +673,8 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
     """Cache the luma of frames ``first .. first+n-1`` as 10-bit values in a .npy file, shape (n, H, W) uint16.
 
     Skipped when ``out`` is at least as new as the modification and change times of ``path`` and holds an array
-    of that shape and type. A copy can preserve the modification time but updates the change time. Any other file
+    of that shape and type. A copy can preserve the modification time but updates the change time. ``out`` gets the time
+    at which its decode began, so a video that changes while it is decoded is decoded again. Any other file
     there (of another shape or type, cut short, or no array at all) is decoded again. Each decode writes a temporary
     file of its own in the folder of ``out`` (``<out>.<pid>.<random>.tmp.npy``) and then moves it into place, so an
     interrupted decode never leaves a short cache behind and decodes of the same cache at the same time do not write
@@ -567,7 +684,7 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
     out = str(out)
     _remove_orphans(out)
     if os.path.exists(out):
-        src = os.stat(path)
+        src = os.stat(_file_name(path))
         if os.stat(out).st_mtime_ns >= max(src.st_mtime_ns, src.st_ctime_ns) and _holds_luma(out, n, height, width):
             return
     if os.path.dirname(out):
@@ -577,6 +694,7 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
     tmp = f"{out}.{os.getpid()}.{secrets.token_hex(4)}.tmp.npy"
     try:
         arr = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.uint16, shape=(n, height, width))
+        begun = os.stat(tmp).st_mtime_ns  # by the clock of the cache's disk, as the time of any file there
         # setpts restarts the timestamps after the cut; without it ffmpeg pads the gap with copies of the first frame
         vf = ["-vf", f"trim=start_frame={first},setpts=PTS-STARTPTS"] if first else []
         p = subprocess.Popen(
@@ -587,7 +705,8 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
                 "-i",
                 _ffmpeg_name(path),
                 "-map",
-                "0:v:0",
+                f"0:{_VIDEO}",
+                *_ANY_ERROR_RATE,
                 *vf,
                 "-fps_mode",
                 "passthrough",
@@ -618,6 +737,7 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
             raise RuntimeError(f"{path}: decoded {got} frames from {first}, expected {n}")
         if status:
             raise RuntimeError(f"ffmpeg failed decoding luma from {path}")
+        os.utime(tmp, ns=(begun, begun))
         os.replace(tmp, out)
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -654,7 +774,7 @@ class StreamFrames:
                 "-i",
                 _ffmpeg_name(path),
                 "-map",
-                "0:v:0",
+                f"0:{_VIDEO}",
                 *skip,
                 "-fps_mode",
                 "passthrough",

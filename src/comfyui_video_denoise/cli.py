@@ -627,7 +627,7 @@ def build_parser() -> argparse.ArgumentParser:
             help="window length (default 0: the longest that every video has from its @FIRST)",
         )
         maps = "person (P) and head (Hd) maps" if name == "evaluate" else "head (Hd) maps"
-        p.add_argument("--regions", type=_path, help=f".npz with {maps} per clip frame")
+        p.add_argument("--regions", type=_path, help=f".npz with {maps} per clip frame, from 0 to 255")
         p.add_argument(
             "--region-first", type=_integer(0), default=0, help="clip frame number of the window's first frame"
         )

@@ -10,9 +10,9 @@ All metrics are in 8-bit code values on luma, computed per frame pair and averag
 - ``drift``: change of the sigma-4 blurred picture against the base: shape and tone changes, not noise.
 - ``spikes``: 95th percentile of per-frame crawl; catches jumps such as batch boundaries.
 
-Regions come from an optional ``.npz`` with ``P`` (person) and ``Hd`` (head) maps, uint8 (frames, h, w), indexed
-by the clip's frame number: ``all``, ``bg``, ``body``, ``head`` and ``face`` (head and person). Without one, only
-``all`` is measured.
+Regions come from an optional ``.npz`` with ``P`` (person) and ``Hd`` (head) maps, uint8 (frames, h, w) from 0 to 255,
+indexed by the clip's frame number: ``all``, ``bg``, ``body``, ``head`` and ``face`` (head and person). Without one,
+only ``all`` is measured.
 
 Needs the ``metrics`` extra (OpenCV).
 """
@@ -40,7 +40,7 @@ from typing import Any
 
 import numpy as np
 
-from .video import VideoInfo, decode_luma, probe
+from .video import VideoInfo, _file_name, decode_luma, probe
 
 REGIONS = ("all", "bg", "body", "head", "face")
 METRICS = ("crawl", "crawl_lf", "grain", "texture", "drift")
@@ -150,8 +150,8 @@ def _map_count(regions: str | os.PathLike, key: str) -> int:
         raise ValueError(f"the {key} array in {regions} has shape {shape}, not one map (height, width) per frame")
     if min(shape[1:]) < 1:
         raise ValueError(f"the {key} array in {regions} has shape {shape}. Each map needs a positive height and width")
-    if dtype.kind not in "biuf":  # booleans, integers and floating-point numbers
-        raise ValueError(f"the {key} array in {regions} holds {dtype}, not numbers")
+    if dtype.kind not in "iuf":  # integers and floating-point numbers; True would count as 1 of 255, so as outside
+        raise ValueError(f"the {key} array in {regions} holds {dtype}, not numbers from 0 to 255")
     return shape[0]
 
 
@@ -168,8 +168,9 @@ def check_region_maps(regions: str | os.PathLike, keys: Iterable[str], frames: I
     Raises:
         OSError: if ``regions`` cannot be read, as when it does not exist.
         ValueError: naming the file, and the array where it is the one at fault, if it is not an ``.npz`` file, lacks
-            one of the arrays ``keys``, or one is not a NumPy array of numbers with a map for each frame; else
-            naming the array with the fewest maps, how many it holds and the first map it lacks.
+            one of the arrays ``keys``, or one is not a NumPy array of numbers with a map, of a height and width of
+            at least 1, for each frame; else naming the array with the fewest maps, how many it holds and the first map
+            it lacks.
 
     """
     counts = {key: _map_count(regions, key) for key in keys}
@@ -320,14 +321,16 @@ _CACHE_FORMAT = 2  # decode the first video stream even when ffmpeg would choose
 def cache_name(source: Source, n: int) -> str:
     """Return the file name of a source's luma cache.
 
-    Include the file's identity, size and modification time as well as the path, window and format. The change
-    time can move when a file manager adds metadata, even during a decode. Check it when reusing the file
-    (see :func:`~comfyui_video_denoise.video.decode_luma`) so that the cache name stays stable.
+    Include the file's size and modification time as well as the path, window and format. Leave out its device and inode
+    numbers: a disk can get another device number each time it is mounted, and some file systems hand out inode numbers
+    as they go, so the cache of an unchanged video would not be found again. The change time can move when a file
+    manager adds metadata: check it when reusing the file (see :func:`~comfyui_video_denoise.video.decode_luma`), so
+    that the cache name stays stable.
 
     """
-    p = Path(source.path).resolve()
+    p = Path(_file_name(source.path)).resolve()
     stat = p.stat()
-    key = f"{_CACHE_FORMAT}|{p}|{source.first}|{n}|{stat.st_dev}|{stat.st_ino}|{stat.st_size}|{stat.st_mtime_ns}"
+    key = f"{_CACHE_FORMAT}|{p}|{source.first}|{n}|{stat.st_size}|{stat.st_mtime_ns}"
     return f"{p.stem[:40]}-{hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()[:12]}.y.npy"
 
 
@@ -596,8 +599,8 @@ def evaluate(
     Raises:
         ValueError: if ``sources`` has no ``"base"``, if ``n`` is below 2, ``region_first`` or ``workers`` below 0,
             if a source's frames are not ``width`` x ``height``, if a source's file ends before its window does, or
-            if ``regions`` is not an ``.npz`` file, or lacks the ``P`` or ``Hd`` array, a map for each frame in one,
-            or a map the window needs (all checked before anything is decoded).
+            if :func:`check_region_maps` refuses ``regions``, which needs the arrays ``P`` and ``Hd`` with a map for
+            each frame of the window (all checked before anything is decoded).
         OSError: if ``regions`` cannot be read, as when it does not exist (also before anything is decoded).
         RuntimeError: if a measuring process cannot start, as when the arrays of ``regions`` cannot be loaded although
             their headers read (corrupt data, for example), naming what failed: "a measuring process could not load
