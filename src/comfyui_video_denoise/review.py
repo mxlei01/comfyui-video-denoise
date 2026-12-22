@@ -31,7 +31,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from . import config
-from .video import _ANY_ERROR_RATE, _VIDEO, _ffmpeg_name, _picture_start, check_output, probe
+from .video import _ANY_ERROR_RATE, _VIDEO, _ffmpeg_name, _sound_input, check_output, probe
 
 # The Rec.709 primaries and transfer, set on the frames of every review: the encoder takes them from there into the
 # stream and the muxer into the container, whatever the inputs were tagged (from ffmpeg 7.1 on, an encode ignores the
@@ -213,18 +213,21 @@ class _Window:
             pre += f"loop=loop={self.loops - 1}:size={self.n}:start=0," + self.retime
         return ["-i", _ffmpeg_name(p.path)], pre
 
-    def sound(self, p: Panel) -> str | None:
-        """Return the audio filter prefix for whole clips with ``p``'s sound, or None for silence.
+    def sound(self, p: Panel, *, tracks: int | None = None) -> tuple[list[str], str] | None:
+        """Return the input arguments and the audio filter prefix for ``p``'s sound under whole clips, or None.
 
         Excerpts are silent, and so is a whole-clip review whose first panel ``p`` has no sound. Otherwise the
-        sound starts where ``p``'s picture does, ``p.first`` frames (``p.first / fps`` seconds) into the file.
+        sound starts where ``p``'s picture does, ``p.first`` frames (``p.first / fps`` seconds) into the file. The
+        review uses the first ``tracks`` of the file's audio tracks, or all of them if that is None. It takes them from
+        an input of their own (see :func:`~comfyui_video_denoise.video._sound_input`).
 
         """
         if self.n or not _has_audio(p.path):
             return None
-        start = _picture_start(p.path)[0] + float(p.first / Fraction(self.fps))
+        arguments, late = _sound_input(p.path, tracks=tracks)
+        start = float(p.first / Fraction(self.fps)) - late
         # not PTS-STARTPTS, which would pull a sound that begins later than that to the start of the picture
-        return f"atrim=start={start:.6f},asetpts=PTS-{start:.6f}/TB," if start else ""
+        return arguments, f"atrim=start={start:.6f},asetpts=PTS-{start:.6f}/TB," if start else ""
 
     def end(self, frames: int) -> str:
         """Return the audio filter that ends the sound with a picture of ``frames`` frames, ``frames / fps`` seconds in.
@@ -234,22 +237,23 @@ class _Window:
         """
         return f"atrim=end={float(frames / Fraction(self.fps)):.6f}"
 
-    def audio(self, p: Panel, panels: Sequence[Panel], *, longest: bool = False) -> list[str]:
-        """Return the audio arguments: the sound of the first panel ``p`` (see :meth:`sound`), or ``-an``.
+    def audio(self, panels: Sequence[Panel], *, longest: bool = False) -> tuple[list[str], list[str]]:
+        """Return the input and the output arguments for the sound of the first panel (see :meth:`sound`), or ``-an``.
 
-        The sound ends where the picture does (see :meth:`end`), which plays as long as the shortest of ``panels``
-        does from its first frame on, or as the longest with ``longest``. It is left whole if ffprobe cannot count
-        the frames of a panel's file.
+        The input comes after those of the ``panels``. The sound ends where the picture does (see :meth:`end`), which
+        plays as long as the shortest of ``panels`` does from its first frame on, or as the longest with ``longest``. It
+        is left whole if ffprobe cannot count the frames of a panel's file.
 
         """
-        pre = self.sound(p)
-        if pre is None:
-            return ["-an"]
+        sound = self.sound(panels[0])
+        if sound is None:
+            return [], ["-an"]
+        arguments, pre = sound
         played = _played(panels)
         if played is not None:
             pre += self.end(max(played) if longest else min(played))
         cut = ["-af", pre.rstrip(",")] if pre else []
-        return ["-map", "0:a", *cut, *AUDIO]
+        return arguments, ["-map", f"{len(panels)}:a", *cut, *AUDIO]
 
 
 def side_by_side(
@@ -294,7 +298,8 @@ def side_by_side(
     k = len(panels)
     boxes = ",".join(f"drawbox=x={j * width - 2}:y=0:w=4:h={height}:color=white@0.9:t=fill" for j in range(1, k))
     fc = ";".join(parts) + ";" + "".join(f"[p{i}]" for i in range(k)) + f"hstack=inputs={k}:shortest=1,{boxes}[v]"
-    _ff([*args, *_picture(fc), *win.audio(panels[0], panels), *_encoder(fps)], out)
+    sound, audio = win.audio(panels)
+    _ff([*args, *sound, *_picture(fc), *audio, *_encoder(fps)], out)
     return Path(out)
 
 
@@ -328,21 +333,22 @@ def ab(
     fps = _rate(fps, first)
     win = _Window(n, loops, fps)
     (ia, pa), (ib, pb) = win.source(0, first), win.source(1, second)
-    sound = win.sound(first)
+    sound = win.sound(first, tracks=1)  # the graph below takes the first track alone
     if sound is None:
         fc = f"{pa}{caption(first.label)}[a];{pb}{caption(second.label)}[b];[a][b]concat=n=2:v=1:a=0[v]"
         _ff([*ia, *ib, *_picture(fc), "-an", *_encoder(fps)], out)
     else:
+        arguments, pre = sound
         played = _played([first, second])
         if played is None:  # a file's frames cannot be counted: the whole sound under each clip
-            sounds = f"[0:a]{sound}asplit=2[s0][s1]"
+            sounds = f"[2:a]{pre}asplit=2[s0][s1]"
         else:  # each clip's sound ends with its picture, so that the next clip follows at once
-            sounds = f"[0:a]{sound}asplit=2[c0][c1];[c0]{win.end(played[0])}[s0];[c1]{win.end(played[1])}[s1]"
+            sounds = f"[2:a]{pre}asplit=2[c0][c1];[c0]{win.end(played[0])}[s0];[c1]{win.end(played[1])}[s1]"
         fc = (
             f"{pa}{caption(first.label)}[a];{pb}{caption(second.label)}[b];"
             f"{sounds};[a][s0][b][s1]concat=n=2:v=1:a=1[v][au]"
         )
-        _ff([*ia, *ib, *_picture(fc), "-map", "[au]", *_encoder(fps), *AUDIO], out)
+        _ff([*ia, *ib, *arguments, *_picture(fc), "-map", "[au]", *_encoder(fps), *AUDIO], out)
     return Path(out)
 
 
@@ -390,7 +396,8 @@ def split(
         f"drawbox=x={x - 2}:y=0:w=4:h={height}:color=white@0.9:t=fill,{caption(first.label)},"
         f"{caption(second.label, x='w-text_w-14')}[v]"
     )
-    _ff([*ia, *ib, *_picture(fc), *win.audio(first, [first, second], longest=True), *_encoder(fps)], out)
+    sound, audio = win.audio([first, second], longest=True)
+    _ff([*ia, *ib, *sound, *_picture(fc), *audio, *_encoder(fps)], out)
     return Path(out)
 
 
@@ -449,5 +456,6 @@ def grid(
     parts.append(
         "".join(rows) + (f"vstack=inputs={len(rows)}:shortest=1," if len(rows) > 1 else "") + "format=yuv420p[v]"
     )
-    _ff([*args, *_picture(";".join(parts)), *win.audio(panels[0], panels), *_encoder(fps)], out)
+    sound, audio = win.audio(panels)
+    _ff([*args, *sound, *_picture(";".join(parts)), *audio, *_encoder(fps)], out)
     return Path(out)

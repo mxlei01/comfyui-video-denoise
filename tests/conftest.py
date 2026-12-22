@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NoReturn
 
+import numpy as np
 import pytest
 import torch
 
@@ -176,6 +177,27 @@ def with_tone(src: str | os.PathLike, dst: Path, codec: str) -> Path:
     remux = ["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", codec, "-shortest"]
     subprocess.run(["ffmpeg", "-v", "error", "-i", os.fspath(src), *tone, *remux, str(dst)], check=True)
     return dst
+
+
+def two_recordings(path: Path, codec: str) -> None:
+    """Write a transport stream of two recordings of 4 seconds each, whose times start from 0 again, with ``codec``.
+
+    Each has a tone from its second 1 to its second 2.
+
+    """
+    once = path.with_name(f"once{path.suffix}")
+    picture = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=4"]
+    tone = ["-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)*between(t\\,1\\,2):sample_rate=48000:duration=4"]
+    subprocess.run(["ffmpeg", "-v", "error", *picture, *tone, "-c:v", "libx264", "-c:a", codec, str(once)], check=True)
+    path.write_bytes(2 * once.read_bytes())
+
+
+def tone_starts(path: str | os.PathLike) -> list[float]:
+    """Return when each tone in ``path`` starts that comes after at least half a second of silence, in seconds."""
+    pcm = ["-map", "0:a", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-f", "f32le", "-"]  # from 0 seconds on
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), *pcm], capture_output=True, check=True).stdout
+    loud = np.flatnonzero(np.abs(np.frombuffer(raw, np.float32)) > 0.1) / 48000
+    return [float(time) for time in loud[np.diff(loud, prepend=-1) > 0.5]]
 
 
 def field_coded_h264(frames: int) -> bytes:

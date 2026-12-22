@@ -37,6 +37,8 @@ from conftest import (
     needs_font,
     noisy_static,
     tag_srgb,
+    tone_starts,
+    two_recordings,
     with_tone,
 )
 
@@ -2451,10 +2453,22 @@ def test_whole_clip_review_keeps_the_sound_in_step_where_refs_picture_and_sound_
     encode = ["-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "aac"]  # no frames repeated for the late start
     subprocess.run(["ffmpeg", "-v", "error", *inputs, *encode, str(ref)], check=True)
     review.split(review.Panel(ref, "REF", first), review.Panel(ref, "SAME", first), out, width=128, height=96)
-    pcm = ["-map", "0:a", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-f", "f32le", "-"]  # from 0 seconds on
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), *pcm], capture_output=True, check=True).stdout
-    onset = int(np.argmax(np.abs(np.frombuffer(raw, np.float32)) > 0.1)) / 48000
-    assert onset == pytest.approx(1 + (0.4 if late == "sound" else -0.4) - first / 25, abs=0.01)
+    assert tone_starts(out) == [pytest.approx(1 + (0.4 if late == "sound" else -0.4) - first / 25, abs=0.01)]
+
+
+@needs_font
+@pytest.mark.parametrize("layout", ["split", "ab"])
+def test_whole_clip_review_keeps_the_sounds_of_two_recordings_with_their_pictures(tmp_path: Path, layout: str) -> None:
+    """Check a reference of two short recordings joined in one transport stream, whose packets are mixed there."""
+    ref, out = tmp_path / "ref.ts", tmp_path / "out.mp4"
+    two_recordings(ref, "ac3")
+    panels = review.Panel(ref, "REF"), review.Panel(ref, "SAME")
+    if layout == "ab":
+        review.ab(*panels, out)
+    else:
+        review.split(*panels, out, width=64, height=48)
+    starts = [1, 5] if layout == "split" else [1, 5, 9, 13]
+    assert tone_starts(out) == [pytest.approx(start, abs=0.05) for start in starts]
 
 
 @needs_font
