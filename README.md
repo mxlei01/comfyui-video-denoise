@@ -191,8 +191,8 @@ comfyui-video-denoise --version
   recording that need the part before it, an AVI's dropped frames and VP8's hidden ones. Where the container gives no
   count, or one that may hold such frames, the whole file is read to count them, and its first packets are decoded, or
   all of them for VP8 and for video coded in fields. A file that broke off or is damaged can give fewer frames than are
-  counted: `stabilize`, `evaluate` and `identity` then stop with an error, and `review` plays the frames there are,
-  without a word.
+  counted: `stabilize`, `evaluate` and `identity` then stop with an error, and `review` plays the frames there are and
+  reports success; only ffmpeg's own messages hint at the damage.
 - **File names:** a file whose name ffmpeg and ffprobe would read as an option or a protocol reaches them as that file.
   A relative name that starts with `-`, such as `-clip.mov`, goes after `--`, which ends the options
   (`comfyui-video-denoise evaluate --frames 60 -- graded.mov -clip.mov`), or is written `./-clip.mov`; both work, and so

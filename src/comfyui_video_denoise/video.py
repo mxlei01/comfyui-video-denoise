@@ -842,13 +842,16 @@ def _luma_filter(path: str | os.PathLike) -> str:
     It converts RGB, full range, and the matrices in ``_CONVERTED_MATRICES``, by the tag of the first frame, which is
     what ffmpeg goes by. Any other video keeps the luma it stores. ffmpeg would take video without a tag for BT.601,
     but it is mostly Rec.709 that lost its tag, and an untagged copy should measure like the original. The tag can also
-    be one that ffmpeg refuses to convert, as in ProRes video whose header leaves the matrix at 0.
+    be one that ffmpeg refuses to convert, such as YCgCo.
+
+    After a first frame that is tagged as Rec.709, each later frame goes by its own tag, which differs where recordings
+    were joined. There ffmpeg does take frames without a tag for BT.601.
 
     """
     matrix = _first_frame(path, "color_space", 1, 2 * _START)
     if matrix in _CONVERTED_MATRICES:
         return "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd"
-    if matrix == "bt709":  # and by each later frame's own tag, which differs where recordings were joined
+    if matrix == "bt709":
         return "scale=out_color_matrix=bt709:out_range=tv"
     # From 7.1 on, ffmpeg refuses frames with one of the other tags, such as YCgCo, whatever in_color_matrix says.
     retag = "" if matrix in (None, "unknown", "reserved", "gbr") else "setparams=colorspace=bt709,"
