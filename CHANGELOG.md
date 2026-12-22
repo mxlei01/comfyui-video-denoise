@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+**Fixes**
+- A uv project can add the package from git or from a clone, as the README describes, next to torch 2.15 or newer. `pyproject.toml` named PyTorch's CUDA 13.0 index for torch on Linux, which uv applies to such a project too, and PyTorch publishes nothing newer than 2.14.1 there, so `uv add` found no solution, on macOS as well. The locked development environment on Linux moves to PyPI's torch 2.15.0, a CUDA 13.2 build.
+
 **Quality checks and CI**
 - The locked development environment takes filelock 4.7.0, and the pinned tools of the release workflow docutils 0.23.2, which fix published vulnerabilities. The package itself asks for neither.
 - CI and the release workflow use uv 0.13.17. uv up to 0.13.9 installs a wheel whose ZIP entries give conflicting sizes, which pip refuses (GHSA-vjvj-3m3f-fgmm).

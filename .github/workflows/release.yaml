@@ -387,7 +387,7 @@ jobs:
           enable-cache: false
 
       # Every dependency of every extra, and the test tools, at the versions uv.lock pins, as CI tests them: torch and
-      # torchvision are the CUDA 13.0 builds on Linux, which run on the CPU here. The project itself is left out: the
+      # torchvision are CUDA builds on Linux, which run on the CPU here. The project itself is left out: the
       # built wheel takes its place.
       - name: Install the locked dependencies without the project
         run: uv sync --all-extras --no-install-project

@@ -14,7 +14,7 @@ endif
 
 .PHONY: dev lint format format-check ty pytest pytest-gpu bandit check all build release-requirements
 
-# The development environment: Python 3.13, torch from the CUDA 13.0 index on Linux, every extra, dev tools.
+# The development environment: Python 3.13, torch from PyPI (a CUDA build on Linux), every extra, dev tools.
 dev:
 	uv sync --all-extras
 

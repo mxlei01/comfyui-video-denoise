@@ -118,3 +118,19 @@ def test_install_release_from_sdist(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     command = scripts / ("comfyui-video-denoise.exe" if os.name == "nt" else "comfyui-video-denoise")
     result = subprocess.run([command, "--version"], text=True, capture_output=True, check=True)
     assert result.stdout.strip() == f"comfyui-video-denoise {version}"
+
+
+def test_no_uv_source_reaches_a_project_that_adds_the_package() -> None:
+    """Check that ``pyproject.toml`` names no uv source, such as a PyTorch index, for anything the package needs.
+
+    uv applies a source to every project that adds the package from git or from a path. An index that stops at an old
+    torch then leaves a project that needs a newer one without a solution.
+
+    """
+    with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as stream:
+        data = tomllib.load(stream)
+    extras = data["project"]["optional-dependencies"].values()
+    needed = {canonicalize_name(Requirement(r).name) for rs in (data["project"]["dependencies"], *extras) for r in rs}
+    assert {"torch", "torchvision", "numpy"} <= needed
+    sources = data["tool"]["uv"].get("sources", {})
+    assert {name for name in sources if canonicalize_name(name) in needed} == set()
