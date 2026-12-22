@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+**Quality checks and CI**
+- The locked development environment takes filelock 4.7.0, and the pinned tools of the release workflow docutils 0.23.2, which fix published vulnerabilities. The package itself asks for neither.
+
 ## 0.1.1 (2026-12-13)
 
 **Fixes**
