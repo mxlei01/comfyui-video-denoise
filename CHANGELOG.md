@@ -4,10 +4,19 @@
 
 **Fixes**
 - A uv project can add the package from git or from a clone, as the README describes, next to torch 2.15 or newer. `pyproject.toml` named PyTorch's CUDA 13.0 index for torch on Linux, which uv applies to such a project too, and PyTorch publishes nothing newer than 2.14.1 there, so `uv add` found no solution, on macOS as well. The locked development environment on Linux moves to PyPI's torch 2.15.0, a CUDA 13.2 build.
+- The commands count the frames that ffmpeg gives, not the packets that a file stores. They differ where a file was cut without encoding from a video with open groups of pictures (x265's default) into an MKV or MPEG-TS, where a recording begins between two keyframes, in an AVI with dropped frames, with VP8's hidden frames, with H.264 coded in fields, and in an MP4 whose last frame has no duration. `evaluate` and `identity` stopped with a traceback on such a file, and `stabilize` at its last frame, after it had computed all of them.
+- Cover art that an MP4 stores in front of its tracks is not taken for the video. `stabilize` and `review` wrote a video of that one picture.
+- Video whose frames come unevenly, as in many recordings of phones and screens, gets its average frame rate. `stabilize` and `review` took the rate of its clock, up to 90000 frames a second, so the picture flashed by in an instant. H.264 coded in fields, as many camcorders record it, and H.264 at one frame a second or slower in an MKV played at double speed for the same reason.
+- `evaluate` finds its cached luma again after a disk is mounted anew, as after a restart. 0.1.1 put the disk's device number into the name of the cache, so an unchanged video was decoded again and its old cache stayed on the disk. The caches of 0.1.0 and 0.1.1 are not read. A video that is replaced while it is decoded is decoded again.
+- `evaluate`, `identity`, `review` and the readers take a window that ends before damaged frames, as in a copy that broke off. ffmpeg 5.1 and 8.1 on report an error for such a file although every frame of the window arrived, and 0.1.1's new check, like `read_frames`, `read_rgb8` and the reviews before it, stopped there.
+- `evaluate` takes a video in ffmpeg's spelling `file:NAME`, and one whose name is not UTF-8, which Linux allows. Both ended in a traceback.
+- `evaluate` and `identity` refuse region maps of booleans. True counted as 1 of 255, so the whole person was measured as background.
+- `stabilize` says so when ffprobe can count no frames in SRC or REF.
 
 **Quality checks and CI**
 - The locked development environment takes filelock 4.7.0, and the pinned tools of the release workflow docutils 0.23.2, which fix published vulnerabilities. The package itself asks for neither.
-- CI and the release workflow use uv 0.13.17. uv up to 0.13.9 installs a wheel whose ZIP entries give conflicting sizes, which pip refuses (GHSA-vjvj-3m3f-fgmm).
+- CI and the release workflow use uv 0.13.17. uv up to 0.13.9 installs a wheel whose ZIP entries give conflicting sizes, where pip refuses it or installs other content (GHSA-vjvj-3m3f-fgmm).
+- The package is tested with ffmpeg 9.0 as well (next to ffprobe 8.1).
 
 ## 0.1.1 (2026-12-13)
 

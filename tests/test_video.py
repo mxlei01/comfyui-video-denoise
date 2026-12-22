@@ -3,14 +3,17 @@
 import errno
 import hashlib
 import io
+import itertools
 import json
 import math
 import ntpath
 import os
 import re
 import shutil
+import struct
 import subprocess
 from collections.abc import Buffer
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -22,7 +25,9 @@ from conftest import (
     REC709_FRAME,
     ZeroFlowRaft,
     colr_tags,
+    cover_first,
     ffprobe_streams,
+    field_coded_h264,
     frame_tags,
     needs_ffmpeg,
     noisy_static,
@@ -38,6 +43,7 @@ from comfyui_video_denoise.video import (
     X265_MAIN10,
     SegmentWriter,
     StreamFrames,
+    VideoInfo,
     count_frames,
     decode_luma,
     probe,
@@ -102,6 +108,242 @@ def test_probe_omits_preroll_of_a_cut_between_keyframes(tmp_path: Path) -> None:
     subprocess.run(["ffmpeg", "-v", "error", "-ss", "1", "-i", str(original), "-c", "copy", str(cut)], check=True)
     assert count_frames(cut) == probe(cut).frames == 75
     assert torch.equal(read_frames(cut, 0, 75, 128, 96), read_frames(original, 25, 75, 128, 96))
+
+
+def _decoded(path: Path) -> int:
+    """Return how many frames ffmpeg decodes from the first video stream of ``path``."""
+    args = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-map",
+        "0:v:0",
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "framemd5",
+        "-",
+    ]
+    listed = subprocess.run(args, capture_output=True, text=True, check=True).stdout
+    return sum(not line.startswith("#") for line in listed.splitlines())
+
+
+@pytest.mark.parametrize(("container", "start"), [("mkv", "2.02"), ("ts", "2.02"), ("mp4", "1")])
+@pytest.mark.parametrize(
+    ("codec", "options"),
+    [("libx265", ["-x265-params", "log-level=error:keyint=25"]), ("mpeg2video", ["-g", "12", "-bf", "2"])],
+)
+def test_probe_leaves_out_the_frames_that_a_cut_parted_from_their_references(
+    tmp_path: Path, codec: str, options: list[str], container: str, start: str
+) -> None:
+    """Check a stream copy that starts in an open group of pictures: frames that need the part before are not counted.
+
+    An MP4 marks them for discard, and they are not taken off twice. Every reader gives all the frames probe counts.
+
+    """
+    original, cut = tmp_path / "original.mkv", tmp_path / f"cut.{container}"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4,noise=alls=20:allf=t"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", codec, *options, str(original)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-ss", start, "-i", str(original), "-c", "copy", str(cut)], check=True)
+    n = probe(cut).frames
+    assert n == _decoded(cut)
+    assert count_frames(cut) == n if container == "mp4" else count_frames(cut) > n
+    assert len(read_frames(cut, 0, n, 128, 96)) == n
+    assert len(read_rgb8(cut, range(n), 128, 96)) == n
+    decode_luma(cut, tmp_path / "luma.npy", 128, 96, 0, n)
+
+
+def test_probe_leaves_out_the_frames_before_the_first_keyframe(tmp_path: Path) -> None:
+    """Check a transport stream that begins between two keyframes, as a recording can."""
+    whole, late = tmp_path / "whole.ts", tmp_path / "late.ts"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "mpeg2video", "-g", "40", str(whole)], check=True)
+    data = whole.read_bytes()
+    late.write_bytes(data[188 * (len(data) // 188 // 5) :])  # a transport stream is made of packets of 188 bytes
+    assert probe(whole).frames == count_frames(whole) == 100
+    assert probe(late).frames == _decoded(late) < count_frames(late) < 100
+
+
+def test_probe_leaves_out_the_frames_that_an_avi_dropped(tmp_path: Path) -> None:
+    """Check an AVI, which stores a dropped frame as an empty chunk and counts it, as capture programs write them."""
+    clip = tmp_path / "dropped.avi"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=2", "-vf", "select='not(between(n,10,15))'"]
+    subprocess.run(
+        ["ffmpeg", "-v", "error", *source, "-fps_mode", "passthrough", "-c:v", "ffv1", str(clip)], check=True
+    )
+    assert probe(clip).frames == _decoded(clip) == 44
+    assert len(read_frames(clip, 43, 1, 128, 96)) == 1
+
+
+@pytest.mark.parametrize("name", ["clip.ts", "clip.mp4", "clip.mkv"])
+def test_probe_takes_two_fields_for_a_frame(tmp_path: Path, name: str) -> None:
+    """Check H.264 coded in fields, with a packet for each field, copied into several containers: its count and rate."""
+    raw, clip = tmp_path / "clip.h264", tmp_path / name
+    raw.write_bytes(field_coded_h264(60))
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(raw), "-c", "copy", str(clip)], check=True)
+    assert count_frames(clip) == 120
+    assert _decoded(clip) == 60
+    assert probe(clip) == VideoInfo(32, 32, 60, "25/1")
+
+
+def test_probe_leaves_out_the_hidden_frames_of_vp8(tmp_path: Path) -> None:
+    """Check a VP8 video with frames that only later frames refer to: each has a packet, and is never shown."""
+    clip = tmp_path / "hidden.webm"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4"]
+    encode = ["-c:v", "libvpx", "-b:v", "150k", "-g", "150", "-auto-alt-ref", "1", "-lag-in-frames", "25"]
+    for step in ("1", "2"):
+        passes = ["-pass", step, "-passlogfile", str(tmp_path / "log")]
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *source, *encode, *passes, str(clip)], check=True)
+    assert count_frames(clip) > probe(clip).frames == _decoded(clip) == 100
+
+
+@pytest.mark.parametrize("packets_of_a_frame", [1, 2])
+def test_probe_decodes_the_whole_file_only_where_packets_go_on_giving_no_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, packets_of_a_frame: int
+) -> None:
+    """Check with a stand-in for H.264 coded in fields, where each frame has two packets, how much probe decodes."""
+    clip = tmp_path / "clip.mkv"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "libx264", str(clip)], check=True)
+    asked: list[int | None] = []
+
+    def lost(path: str | os.PathLike, packets: int | None = None) -> int:
+        """Return how many of the packets a frame's first packet stands for, and record how many are decoded."""
+        asked.append(packets)
+        return (packets or 100) - (packets or 100) // packets_of_a_frame
+
+    monkeypatch.setattr(video, "_lost", lost)
+    assert probe(clip).frames == 100 // packets_of_a_frame
+    assert asked == ([64] if packets_of_a_frame == 1 else [64, 32, None])
+
+
+def test_probe_leaves_out_a_last_frame_without_a_duration(tmp_path: Path) -> None:
+    """Check an MP4 whose last frame has no duration, as ffmpeg 7.1 writes one after some filters: it is never shown.
+
+    The count and the timing that the file states agree all the same. Write a longer last frame, so that its duration
+    has an entry of its own, and then set that to 0 and end the edit and the track before the frame.
+
+    """
+    plain, clip = tmp_path / "plain.mp4", tmp_path / "clip.mp4"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=2"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "libx264", "-bf", "0", str(plain)], check=True)
+    longer = ["-c", "copy", "-bsf:v", "setts=duration='if(eq(N,49),2*DURATION,DURATION)'"]
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(plain), *longer, str(clip)], check=True)
+    data = bytearray(clip.read_bytes())
+    stts, elst, mdhd, mvhd = (data.index(name) + 8 for name in (b"stts", b"elst", b"mdhd", b"mvhd"))
+    (movie_units,) = struct.unpack_from(">I", data, mvhd + 8)  # to a second: 1000, or the track's own in ffmpeg 9.0
+    assert struct.unpack_from(">5I", data, stts) == (2, 49, 512, 1, 1024)
+    struct.pack_into(">I", data, stts + 16, 0)
+    struct.pack_into(">I", data, elst + 4, movie_units * 49 // 25)
+    struct.pack_into(">I", data, mdhd + 12, 49 * 512)
+    clip.write_bytes(data)
+    assert ffprobe_streams(clip, "nb_frames", select="v") == [{"nb_frames": "50"}]
+    assert probe(clip).frames == _decoded(clip) == 49
+
+
+def test_probe_gives_the_average_rate_of_frames_that_come_unevenly(tmp_path: Path) -> None:
+    """Check a clip like a phone's, of 30 uneven frames a second: its base rate is its clock's, 90000 a second."""
+    clip = tmp_path / "uneven.mp4"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=3"]
+    uneven = ["-vf", "settb=1/90000,setpts='PTS+random(1)*1170'", "-fps_mode", "vfr", "-enc_time_base", "1/90000"]
+    encode = ["-c:v", "libx264", "-bf", "0", "-video_track_timescale", "90000"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *uneven, *encode, str(clip)], check=True)
+    assert ffprobe_streams(clip, "r_frame_rate", select="v") == [{"r_frame_rate": "90000/1"}]
+    assert probe(clip).frames == 90
+    assert float(Fraction(probe(clip).fps)) == pytest.approx(30, rel=0.03)
+
+
+def test_probe_gives_the_base_rate_of_a_steady_clip_with_a_long_last_frame(tmp_path: Path) -> None:
+    """Check a clip at 25 frames a second whose last frame stays for 20 seconds: it is not slowed to the average."""
+    plain, clip = tmp_path / "plain.mp4", tmp_path / "clip.mp4"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=2"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "libx264", "-bf", "0", str(plain)], check=True)
+    longer = ["-c", "copy", "-bsf:v", "setts=duration='if(eq(N,49),500*DURATION,DURATION)'"]
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(plain), *longer, str(clip)], check=True)
+    (rates,) = ffprobe_streams(clip, "r_frame_rate,avg_frame_rate", select="v")
+    assert Fraction(rates["avg_frame_rate"]) < 3
+    assert rates["r_frame_rate"] == probe(clip).fps == "25/1"
+
+
+@pytest.mark.parametrize(
+    ("base", "average", "fields", "steps", "rate"),
+    [
+        ("25/1", "25/1", False, None, "25/1"),
+        ("30/1", "27/1", False, None, "30/1"),  # a tenth of the frames dropped: the others keep their times
+        ("25/1", "0/0", False, None, "25/1"),
+        ("0/0", "25/1", False, None, "0/0"),
+        ("60000/1001", "24000/1001", False, [2, 3], "24000/1001"),  # film on a DVD
+        ("60000/1001", "60000/1001", True, [2], "30000/1001"),  # fields in an MP4
+        ("50/1", "25/1", True, [2], "25/1"),  # fields in a transport stream
+        ("25/1", "25/1", True, [1], "25/1"),  # interlaced, both fields in one packet
+        ("25/1", "24/1", True, [1, 1, 2], "25/1"),  # the same with dropped frames
+        ("25/1", "10/1", False, [1] * 19 + [200], "25/1"),  # a gap
+        ("90000/1", "2997/100", False, [2990, 3010, 3003], "2997/100"),  # a phone's clock
+        ("50/1", "25/1", False, [], "25/1"),  # no frame has a time
+    ],
+)
+def test_frame_rate_looks_at_the_frames_only_where_it_has_to(  # noqa: PLR0913 (one argument for each column)
+    monkeypatch: pytest.MonkeyPatch, base: str, average: str, fields: bool, steps: list[int] | None, rate: str
+) -> None:
+    """Check the rate from ffprobe's two rates and from how many steps of the base rate the first frames are apart."""
+    asked: list[str | os.PathLike] = []
+
+    def first_times(path: str | os.PathLike) -> list[float]:
+        """Return the times of frames that are ``steps`` apart, over and over, and record the call."""
+        asked.append(path)
+        ticks = itertools.accumulate((steps or []) * 6)
+        return [float(tick / Fraction(base)) for tick in ticks]
+
+    monkeypatch.setattr(video, "_first_times", first_times)
+    stream = {"r_frame_rate": base, "avg_frame_rate": average}
+    assert video._frame_rate("clip.mp4", stream, fields=fields) == rate
+    assert asked == ([] if steps is None else ["clip.mp4"])
+
+
+def test_probe_gives_the_rate_of_the_frames_and_not_of_the_fields(tmp_path: Path) -> None:
+    """Check H.264 at one frame a second in an MKV, whose base rate ffprobe gives as two: the rate of its fields."""
+    clip = tmp_path / "slow.mkv"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=1:duration=20"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "libx264", str(clip)], check=True)
+    assert probe(clip) == VideoInfo(128, 96, 20, "1/1")
+
+
+def test_readers_take_the_video_and_not_a_cover_stored_before_it(tmp_path: Path) -> None:
+    """Check an MP4 whose cover picture, of the video's own size, comes first: it is not taken for the video."""
+    clip, cover, cache = tmp_path / "clip.mp4", tmp_path / "cover.png", tmp_path / "luma.npy"
+    grey = ["-f", "lavfi", "-i", "color=gray:size=128x96:rate=25:duration=0.4"]
+    white = ["-f", "lavfi", "-i", "color=white:size=128x96", "-frames:v", "1"]
+    subprocess.run(["ffmpeg", "-v", "error", *grey, "-c:v", "libx264", str(clip)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", *white, str(cover)], check=True)
+    cover_first(clip, cover)
+    assert [s["codec_name"] for s in ffprobe_streams(clip, "codec_name", select="v")] == ["png", "h264"]
+    assert probe(clip) == VideoInfo(128, 96, 10, "25/1")
+    assert count_frames(clip) == 10
+    assert read_frames(clip, 0, 10, 128, 96).max() < 0.6
+    assert read_rgb8(clip, [0, 9], 128, 96).max() < 150
+    decode_luma(clip, cache, 128, 96, 0, 10)
+    assert np.load(cache).max() < 600
+    with StreamFrames(clip, 10, 128, 96) as frames:
+        assert frames[0].max() < 0.6
+
+
+@pytest.mark.parametrize(("name", "encoder"), [("clip.mp4", ["libx264", "-bf", "3"]), ("clip.mov", ["prores_ks"])])
+def test_probe_does_not_read_the_whole_of_an_ordinary_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, encoder: list[str]
+) -> None:
+    """Check that probe takes the frame count that the container of an ordinary file stores: a long file is not read."""
+    clip = tmp_path / name
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30000/1001", "-frames:v", "50"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", *encoder, str(clip)], check=True)
+
+    def refuse(*args: Any) -> NoReturn:
+        """Fail: the file's packets are being read."""
+        pytest.fail(f"probe reads all of {name}")
+
+    monkeypatch.setattr(video, "_shown_packets", refuse)
+    assert probe(clip).frames == 50
 
 
 def test_probe_counts_only_displayed_frames_when_an_edit_ends_early(tmp_path: Path) -> None:
@@ -1640,13 +1882,17 @@ def test_an_interrupted_run_whose_settings_lack_the_input_fingerprints_continues
 def test_stabilize_video_refuses_a_src_and_ref_of_another_size_or_length(
     tmp_path: Path, clip: tuple[Path, torch.Tensor]
 ) -> None:
-    """Check that SRC and REF must have the same frame size and length, before anything is written."""
+    """Check that SRC and REF must have the same frame size and length, and any frames, before anything is written."""
     path, noisy = clip
-    shorter, narrower = tmp_path / "shorter.mov", tmp_path / "narrower.mov"
+    shorter, narrower, empty = tmp_path / "shorter.mov", tmp_path / "narrower.mov", tmp_path / "empty.avi"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=64x48", "-frames:v", "0"]
+    subprocess.run(["ffmpeg", "-v", "quiet", *source, "-c:v", "mjpeg", str(empty)], check=False)  # ffmpeg 8.1 warns
     write_prores(noisy[:19], shorter, "60000/1001")
     write_prores(noisy[:, :, :32], narrower, "60000/1001")
     raft = ZeroFlowRaft()
     cases = [
+        (empty, path, "SRC has no frames that ffprobe can count"),
+        (path, empty, "REF has no frames that ffprobe can count"),
         (path, shorter, "SRC 64x48 20 frames does not match REF 64x48 19 frames"),
         (shorter, path, "SRC 64x48 19 frames does not match REF 64x48 20 frames"),
         (path, narrower, "SRC 64x48 20 frames does not match REF 32x48 20 frames"),
@@ -1662,7 +1908,7 @@ def test_stabilize_video_refuses_a_src_and_ref_of_another_size_or_length(
                 encoder=X265_MAIN10,
                 torch_threads=torch.get_num_threads(),  # keep this process's setting for the tests that follow
             )
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["clip.mov", "narrower.mov", "shorter.mov"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["clip.mov", "empty.avi", "narrower.mov", "shorter.mov"]
     assert raft.calls == 0
 
 
@@ -2092,6 +2338,59 @@ def test_decode_luma_does_not_cache_output_from_a_failed_decoder(
     with pytest.raises(RuntimeError, match="ffmpeg failed decoding luma"):
         decode_luma(path, tmp_path / "cache" / "y.npy", 64, 48, 0, 4)
     assert list((tmp_path / "cache").iterdir()) == []
+
+
+def test_readers_take_a_window_before_damaged_frames(tmp_path: Path) -> None:
+    """Check that frames damaged after the window do not refuse it, as in a copy that broke off.
+
+    ffmpeg decodes on past the window until it has written the last frame. Where most of what it tried is damaged,
+    ffmpeg 5.1 and 8.1 on exit with status 69 although every requested frame arrived; 6.1 and 7.1 do not.
+
+    """
+    good, bad = tmp_path / "good.mov", tmp_path / "bad.mov"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "png", str(good)], check=True)
+    entries = ["-select_streams", "v:0", "-show_entries", "packet=pos,size", "-of", "json"]
+    listed = subprocess.run(["ffprobe", "-v", "error", *entries, str(good)], capture_output=True, check=True).stdout
+    data = bytearray(good.read_bytes())
+    for packet in json.loads(listed)["packets"][6:]:
+        start, size = int(packet["pos"]), int(packet["size"])
+        data[start : start + size] = bytes(size)
+    bad.write_bytes(data)
+    for clip in (good, bad):
+        decode_luma(clip, clip.with_suffix(".npy"), 128, 96, 0, 6)
+    assert np.array_equal(np.load(bad.with_suffix(".npy")), np.load(good.with_suffix(".npy")))
+    assert torch.equal(read_frames(bad, 0, 6, 128, 96), read_frames(good, 0, 6, 128, 96))
+    assert np.array_equal(read_rgb8(bad, range(6), 128, 96), read_rgb8(good, range(6), 128, 96))
+
+
+def test_decode_luma_decodes_a_video_again_that_changed_during_the_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check that a cache is as old as the start of its decode, so a file moved over the video meanwhile is seen.
+
+    The other file has the same size and modification time, so only its change time tells it from the video.
+
+    """
+    clip, other, out = tmp_path / "clip.avi", tmp_path / "other.avi", tmp_path / "luma.npy"
+    for path, colour in ((clip, "black"), (other, "white")):
+        source = ["-f", "lavfi", "-i", f"color=c={colour}:s=128x96:r=25", "-frames:v", "4"]
+        subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "rawvideo", str(path)], check=True)
+    shutil.copystat(clip, other)
+    assert clip.stat().st_size == other.stat().st_size
+    wait = subprocess.Popen.wait
+
+    def replaced_meanwhile(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        """Move the other file over the video once ffmpeg has delivered its frames, then wait for ffmpeg."""
+        other.replace(clip)
+        return wait(process, timeout=timeout)
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess.Popen, "wait", replaced_meanwhile)
+        decode_luma(clip, out, 128, 96, 0, 4)
+    assert np.load(out).max() < 100  # the black video, which is gone
+    decode_luma(clip, out, 128, 96, 0, 4)
+    assert np.load(out).min() > 900
 
 
 def test_decode_luma_that_fails_leaves_no_temporary_file(

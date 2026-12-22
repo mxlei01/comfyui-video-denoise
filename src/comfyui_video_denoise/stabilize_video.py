@@ -328,9 +328,13 @@ def check_inputs(src: VideoInfo, ref: VideoInfo) -> None:
         ref: what ``probe`` gave for REF.
 
     Raises:
-        ValueError: "SRC <width>x<height> <n> frames does not match REF <width>x<height> <n> frames", if they differ.
+        ValueError: "SRC has no frames that ffprobe can count" (or REF); "SRC <width>x<height> <n> frames does not match
+            REF <width>x<height> <n> frames", if they differ.
 
     """
+    for name, info in (("SRC", src), ("REF", ref)):
+        if info.frames < 1:
+            raise ValueError(f"{name} has no frames that ffprobe can count")
     if (src.width, src.height, src.frames) != (ref.width, ref.height, ref.frames):
         raise ValueError(
             f"SRC {src.width}x{src.height} {src.frames} frames does not match "

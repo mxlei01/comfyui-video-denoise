@@ -25,7 +25,7 @@ Report a security problem privately instead, as [SECURITY.md](SECURITY.md) expla
 5. **Checks.** Run `make dev` once, then `make check` before you push. They need [uv](https://docs.astral.sh/uv/)
    and ffmpeg 6.0 or newer, on Linux x86_64 or on macOS with Apple silicon (`uv.lock` leaves out Linux on aarch64).
    The package itself needs ffmpeg 5.1 or newer, but one test uses `-display_rotation`, which 6.0 added; the tests
-   are run with ffmpeg 6.1 (as in CI), 7.1 and 8.1.
+   are run with ffmpeg 6.1 (as in CI), 7.1, 8.1 and 9.0 (7.1 and 9.0 next to ffprobe 8.1).
    `make dev` installs Python 3.13, every extra and the development tools (on Linux, torch is the CUDA build, a
    download of over 3 GB). `make check` runs ruff, the ruff format check, ty, bandit and the tests that need no GPU,
    as the `check` job in CI does on Ubuntu 24.04. Some tests skip, and say why, without ffmpeg's `drawtext` filter,

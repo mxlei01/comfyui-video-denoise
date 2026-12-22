@@ -25,4 +25,6 @@ These are the places where comfyui-video-denoise handles input that may come fro
 - **Model files.** The RAFT-large weights are downloaded over https and kept only if their SHA-256 starts with the
   prefix in their file name, and are loaded with `torch.load(..., weights_only=True)`. The InsightFace models are run
   by onnxruntime. Both are read from the model folder (`COMFYUI_VIDEO_DENOISE_MODELS`), so anyone who can write to that
-  folder can replace them. A weights file that runs code although it is loaded this way is for PyTorch to fix.
+  folder can replace them. A weights file that runs code although it is loaded this way is for PyTorch to fix. PyTorch
+  before 2.10 has known flaws in this way of loading (CVE-2025-32434, CVE-2026-24747), so use 2.10 or newer where others
+  can write to that folder.

@@ -188,9 +188,9 @@ def identity_scores(
 
     Raises:
         ValueError: if ``versions`` is empty, ``n`` or ``step`` below 1 or ``region_first`` below 0, if a video's
-            frames are not ``width`` x ``height``, if a video's file ends before its window does, or if ``regions``
-            is not an ``.npz`` file, or lacks the ``Hd`` array, a map for each frame in it, or the map of a sampled
-            frame (all checked before anything is read or a model loaded).
+            frames are not ``width`` x ``height``, if a video's file ends before its window does, or if
+            :func:`~comfyui_video_denoise.metrics.check_region_maps` refuses ``regions``, which needs the array ``Hd``
+            with a map for each sampled frame (all checked before anything is read or a model loaded).
         NoFaceError: a ValueError, if no sampled frame of ``ref`` shows a confident face.
         OSError: if ``regions`` cannot be read, as when it does not exist (also before anything is read).
         FileNotFoundError: an OSError, if the models folder lacks a model file (see :func:`load_sessions`), before
