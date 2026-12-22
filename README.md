@@ -225,7 +225,8 @@ comfyui-video-denoise --version
 - **Region maps:** `--regions` names an `.npz` file with the arrays `P` (person) and `Hd` (head), of which `identity`
   reads only `Hd`. Each holds one map per frame of the clip, shape (frames, height, width), of a height and width of at
   least 1, with numbers from 0 (outside) to 255 (inside). A mask of booleans is refused. One of 0 and 1 is not, but
-  reads as empty: `evaluate` then gives `nan` for the body, the head and the face, and `identity` finds no face.
+  reads as empty (multiply it by 255): `evaluate` then gives `nan` for the body, the head and the face, and `identity`
+  finds no face.
   `identity` also skips a frame whose head covers fewer than 50 pixels of its map. The window's first map is number
   `--region-first` (default 0), whatever `@FIRST` is: for a window that starts at frame 120 of the clip, give
   `--region-first 120`.
@@ -234,7 +235,7 @@ comfyui-video-denoise --version
   1920x1080), and is used again as long as the video's file is unchanged. Any change has it decoded again, a copy of an
   older video over it included, and so has a change of its metadata alone, such as its permissions or a file manager's
   tag. Finished cache files are never deleted, neither those of a video's earlier versions nor those of earlier
-  releases, which later ones may not read: empty the folder when it grows too large.
+  releases, which later ones may not read: empty the folder when it grows too large and no `evaluate` is running.
 - **Measuring processes in `evaluate`:** `--workers N` sets them. The default is a quarter of the CPUs the command
   may use (all of them, or the ones `taskset` allows), at most 48. If they cannot start, as when the arrays in the
   `--regions` file are corrupt or cut off (the checks before decoding read only their headers), the command stops

@@ -321,17 +321,17 @@ _CACHE_FORMAT = 2  # decode the first video stream even when ffmpeg would choose
 def cache_name(source: Source, n: int) -> str:
     """Return the file name of a source's luma cache.
 
-    Include the file's size and modification time as well as the path, window and format. Leave out its device and inode
-    numbers: a disk can get another device number each time it is mounted, and some file systems hand out inode numbers
-    as they go, so the cache of an unchanged video would not be found again. The change time can move when a file
-    manager adds metadata: check it when reusing the file (see :func:`~comfyui_video_denoise.video.decode_luma`), so
-    that the cache name stays stable.
+    Include the file's inode number, size and modification time as well as the path, window and format. The inode number
+    tells a file apart that was moved over another one where a move leaves the change time alone (HFS+). Leave out the
+    device number: a disk can get another one each time it is mounted, and the cache of an unchanged video would not be
+    found again. The change time can move when a file manager adds metadata: check it when reusing the file (see
+    :func:`~comfyui_video_denoise.video.decode_luma`), so that the cache name stays stable.
 
     """
     p = Path(_file_name(source.path)).resolve()
     stat = p.stat()
-    key = f"{_CACHE_FORMAT}|{p}|{source.first}|{n}|{stat.st_size}|{stat.st_mtime_ns}"
-    return f"{p.stem[:40]}-{hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()[:12]}.y.npy"
+    key = f"{_CACHE_FORMAT}|{p}|{source.first}|{n}|{stat.st_ino}|{stat.st_size}|{stat.st_mtime_ns}"
+    return f"{p.stem[:40]}-{hashlib.sha1(os.fsencode(key), usedforsecurity=False).hexdigest()[:12]}.y.npy"
 
 
 def _decode_jobs(

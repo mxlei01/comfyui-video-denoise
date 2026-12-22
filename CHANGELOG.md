@@ -8,8 +8,8 @@
 - Cover art that an MP4 stores in front of its tracks is not taken for the video. `stabilize` and `review` wrote a video of that one picture.
 - Video whose frames come unevenly, as in many recordings of phones and screens, gets its average frame rate. `stabilize` and `review` took the rate of its clock, up to 90000 frames a second, so the picture flashed by in an instant. H.264 coded in fields, as many camcorders record it, and H.264 at one frame a second or slower in an MKV played at double speed for the same reason.
 - `evaluate` finds its cached luma again after a disk is mounted anew, as after a restart. 0.1.1 put the disk's device number into the name of the cache, so an unchanged video was decoded again and its old cache stayed on the disk. The caches of 0.1.0 and 0.1.1 are not read. A video that is replaced while it is decoded is decoded again.
-- `evaluate`, `identity` and the readers take a window that ends before damaged frames, as in a copy that broke off. ffmpeg 5.1 and 8.1 on report an error for such a file although every frame of the window arrived, and 0.1.1's new check, like `read_frames` and `read_rgb8` before it, refused it.
-- `evaluate` takes a video in ffmpeg's spelling `file:NAME`, which ended in a traceback.
+- `evaluate`, `identity`, `review` and the readers take a window that ends before damaged frames, as in a copy that broke off. ffmpeg 5.1 and 8.1 on report an error for such a file although every frame of the window arrived, and 0.1.1's new check, like `read_frames`, `read_rgb8` and the reviews before it, stopped there.
+- `evaluate` takes a video in ffmpeg's spelling `file:NAME`, and one whose name is not UTF-8, which Linux allows. Both ended in a traceback.
 - `evaluate` and `identity` refuse region maps of booleans. True counted as 1 of 255, so the whole person was measured as background.
 - `stabilize` says so when ffprobe can count no frames in SRC or REF.
 

@@ -31,7 +31,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from . import config
-from .video import _VIDEO, _ffmpeg_name, check_output, probe
+from .video import _ANY_ERROR_RATE, _VIDEO, _ffmpeg_name, check_output, probe
 
 # The Rec.709 primaries and transfer, set on the frames of every review: the encoder takes them from there into the
 # stream and the muxer into the container, whatever the inputs were tagged (from ffmpeg 7.1 on, an encode ignores the
@@ -143,7 +143,7 @@ def caption(text: str, x: str = "14", y: str = "14", size: int = 34) -> str:
 
 def _ff(args: list[str], out: str | os.PathLike) -> None:
     """Run ffmpeg quietly with ``args``, writing the file ``out`` (overwriting it); raise if it fails."""
-    subprocess.run(["ffmpeg", "-v", "error", "-y", *args, _ffmpeg_name(out, output=True)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", *_ANY_ERROR_RATE, "-y", *args, _ffmpeg_name(out, output=True)], check=True)
 
 
 def _has_audio(path: str | os.PathLike) -> bool:

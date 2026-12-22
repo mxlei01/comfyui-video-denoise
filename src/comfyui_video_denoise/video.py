@@ -94,8 +94,9 @@ MAX_SELECT = 100_000
 # Cover art can be stored before the video, and "v:0" would take it for the video.
 _VIDEO = "V:0"
 
-# For the readers, which check that they got every frame they asked for. ffmpeg decodes on past the last of them while
-# it writes. Where most of what it tries there is damaged, ffmpeg 5.1 and 8.1 on would exit with status 69 all the same.
+# For the readers, which check that they got every frame they asked for, and for the reviews. ffmpeg decodes on past the
+# last frame of a window while it writes. Where most of what it tries there is damaged, ffmpeg 5.1 and 8.1 on would exit
+# with status 69 all the same.
 _ANY_ERROR_RATE = ("-max_error_rate", "1")
 
 # How many packets, from a file's first keyframe on, probe decodes to find those that give no frame. The frames that

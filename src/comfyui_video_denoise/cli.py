@@ -629,7 +629,10 @@ def build_parser() -> argparse.ArgumentParser:
         maps = "person (P) and head (Hd) maps" if name == "evaluate" else "head (Hd) maps"
         p.add_argument("--regions", type=_path, help=f".npz with {maps} per clip frame, from 0 to 255")
         p.add_argument(
-            "--region-first", type=_integer(0), default=0, help="clip frame number of the window's first frame"
+            "--region-first",
+            type=_integer(0),
+            default=0,
+            help="number of the map of the window's first frame (default 0, also where the videos start at an @FIRST)",
         )
         p.add_argument("--json", type=_path, help="also write the results to this JSON file")
         if name == "evaluate":

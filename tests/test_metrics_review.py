@@ -159,9 +159,10 @@ def test_metric_workers_run_opencv_on_one_thread(monkeypatch: pytest.MonkeyPatch
 
 
 def test_cache_name_changes_with_the_window_and_the_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check that each window of a file gets its own luma cache, and that a rewritten file of another size does too.
+    """Check that each window of a file gets its own luma cache, and so does a file with another inode, size or time.
 
-    A cache format of another number gets a name of its own as well.
+    A cache format of another number gets a name of its own as well. The same file on a disk that was mounted again,
+    which can have another device number then, does not.
 
     """
     clip = tmp_path / "clip.mov"
@@ -175,20 +176,32 @@ def test_cache_name_changes_with_the_window_and_the_file(tmp_path: Path, monkeyp
     stat = Path.stat
 
     def mounted_again(path: Path, *, follow_symlinks: bool = True) -> types.SimpleNamespace:
-        """Return the file's state with the device and inode numbers that another mount of its disk could give it."""
+        """Return the file's state with the device number that another mount of its disk could give it."""
         s = stat(path, follow_symlinks=follow_symlinks)
-        return types.SimpleNamespace(
-            st_dev=s.st_dev + 1, st_ino=s.st_ino + 1, st_size=s.st_size, st_mtime_ns=s.st_mtime_ns, st_mode=s.st_mode
-        )
+        same = {k: getattr(s, k) for k in ("st_mode", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")}
+        return types.SimpleNamespace(st_dev=s.st_dev + 1, **same)
 
     with monkeypatch.context() as m:
         m.setattr(Path, "stat", mounted_again)
         assert cache_name(Source(clip), 6) in names
+    other = tmp_path / "other.mov"
+    shutil.copy2(clip, other)
+    other.replace(clip)  # another file of the same size and time moved over it
+    assert cache_name(Source(clip), 6) not in names
+    names.add(cache_name(Source(clip), 6))
     os.utime(clip, ns=(0, 0))  # as an older video of the same size copied over it with its times
     assert cache_name(Source(clip), 6) not in names
     names.add(cache_name(Source(clip), 6))
     clip.write_bytes(b"0" * 11)
+    os.utime(clip, ns=(0, 0))  # only the size is another
     assert cache_name(Source(clip), 6) not in names
+
+
+def test_cache_name_takes_a_file_name_in_another_encoding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check a name that is not UTF-8, which Linux allows and macOS does not, so the file's state is a stand-in."""
+    state = tmp_path.stat()
+    monkeypatch.setattr(Path, "stat", lambda path, *, follow_symlinks=True: state)
+    assert cache_name(Source(tmp_path / os.fsdecode(b"caf\xe9.mov")), 6).startswith(os.fsdecode(b"caf\xe9-"))
 
 
 @pytest.mark.parametrize("move", [False, True], ids=["copied", "moved"])
@@ -2380,6 +2393,23 @@ def test_whole_clip_review_keeps_the_sound_whole_when_a_frame_count_is_unknown(
     out = _review(layout, ref, ramp, tmp_path / "review.mp4")
     [audio] = ffprobe_streams(out, "duration", select="a")
     assert float(audio["duration"]) == pytest.approx(heard, abs=1e-6)
+
+
+@needs_font
+def test_review_takes_an_excerpt_before_damaged_frames(tmp_path: Path) -> None:
+    """Check that frames damaged after the excerpt do not stop a review, although ffmpeg tries to decode them too."""
+    good, bad = tmp_path / "good.mov", tmp_path / "bad.mov"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=4"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, "-c:v", "png", str(good)], check=True)
+    packets = ["-select_streams", "v", "-show_entries", "packet=pos", "-of", "csv=p=0"]
+    listed = subprocess.run(["ffprobe", "-v", "error", *packets, str(good)], capture_output=True, text=True, check=True)
+    start = int(listed.stdout.split()[12].strip(","))
+    data = bytearray(good.read_bytes())
+    data[start : data.index(b"moov") - 4] = bytes(data.index(b"moov") - 4 - start)
+    bad.write_bytes(data)
+    out = tmp_path / "out.mp4"
+    review.ab(review.Panel(good, "GOOD"), review.Panel(bad, "BAD"), out, n=12, loops=1)
+    assert probe(out).frames == 24
 
 
 @pytest.mark.parametrize("loops", [0, -1])
