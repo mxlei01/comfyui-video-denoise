@@ -4,6 +4,7 @@
 
 **Quality checks and CI**
 - The locked development environment takes filelock 4.7.0, and the pinned tools of the release workflow docutils 0.23.2, which fix published vulnerabilities. The package itself asks for neither.
+- CI and the release workflow use uv 0.13.17. uv up to 0.13.9 installs a wheel whose ZIP entries give conflicting sizes, which pip refuses (GHSA-vjvj-3m3f-fgmm).
 
 ## 0.1.1 (2026-12-13)
 
