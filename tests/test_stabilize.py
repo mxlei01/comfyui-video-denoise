@@ -334,6 +334,31 @@ def test_the_sound_stays_in_step_where_refs_first_frames_cannot_be_decoded(
     assert onset == pytest.approx(flash, abs=0.03)
 
 
+@needs_ffmpeg
+def test_a_sound_that_starts_late_in_a_transport_stream_is_copied(tmp_path: Path, zero_raft: ZeroFlowRaft) -> None:
+    """Check a sound that starts after 6 megabytes of picture: by itself ffmpeg looks for its form in the first 5."""
+    ref = tmp_path / "ref.ts"
+    picture = ["-f", "lavfi", "-i", "color=gray:size=320x192:rate=10:duration=7,noise=alls=100:allf=t"]
+    tone = ["-itsoffset", "6", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1"]
+    encode = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-c:a", "aac"]
+    subprocess.run(["ffmpeg", "-v", "error", *picture, *tone, *encode, str(ref)], check=True)
+    assert ref.stat().st_size > 6_000_000
+    out = stabilize_video(
+        ref,
+        ref,
+        tmp_path / "out.mp4",
+        radius=1,
+        device="cpu",
+        raft=zero_raft,
+        encoder=X265_MAIN10,
+        torch_threads=torch.get_num_threads(),
+    )
+    assert count_frames(out) == 70
+    [sound] = ffprobe_streams(out, "start_time,duration", select="a")
+    assert float(sound["start_time"]) == pytest.approx(6, abs=0.03)
+    assert float(sound["duration"]) == pytest.approx(1, abs=0.05)
+
+
 @pytest.fixture
 def clip_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Write an 8-frame 64x48 ProRes clip, clip.mov, into ``tmp_path``, and make that the current folder.

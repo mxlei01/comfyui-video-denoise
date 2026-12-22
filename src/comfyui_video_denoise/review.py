@@ -213,16 +213,17 @@ class _Window:
             pre += f"loop=loop={self.loops - 1}:size={self.n}:start=0," + self.retime
         return ["-i", _ffmpeg_name(p.path)], pre
 
-    def sound(self, p: Panel) -> str | None:
+    def sound(self, p: Panel, *, tracks: int | None = None) -> str | None:
         """Return the audio filter prefix for whole clips with ``p``'s sound, or None for silence.
 
         Excerpts are silent, and so is a whole-clip review whose first panel ``p`` has no sound. Otherwise the
-        sound starts where ``p``'s picture does, ``p.first`` frames (``p.first / fps`` seconds) into the file.
+        sound starts where ``p``'s picture does, ``p.first`` frames (``p.first / fps`` seconds) into the file. The
+        review uses the first ``tracks`` of the file's audio tracks, or all of them if that is None.
 
         """
         if self.n or not _has_audio(p.path):
             return None
-        start = _picture_start(p.path)[0] + float(p.first / Fraction(self.fps))
+        start = _picture_start(p.path, tracks=tracks)[0] + float(p.first / Fraction(self.fps))
         # not PTS-STARTPTS, which would pull a sound that begins later than that to the start of the picture
         return f"atrim=start={start:.6f},asetpts=PTS-{start:.6f}/TB," if start else ""
 
@@ -328,7 +329,7 @@ def ab(
     fps = _rate(fps, first)
     win = _Window(n, loops, fps)
     (ia, pa), (ib, pb) = win.source(0, first), win.source(1, second)
-    sound = win.sound(first)
+    sound = win.sound(first, tracks=1)  # the graph below takes the first track alone
     if sound is None:
         fc = f"{pa}{caption(first.label)}[a];{pb}{caption(second.label)}[b];[a][b]concat=n=2:v=1:a=0[v]"
         _ff([*ia, *ib, *_picture(fc), "-an", *_encoder(fps)], out)

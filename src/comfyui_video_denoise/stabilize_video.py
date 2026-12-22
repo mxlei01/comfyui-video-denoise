@@ -255,7 +255,8 @@ def _record_settings(seg_dir: Path, settings: dict[str, Any]) -> None:
     The input files' fingerprints (``src`` and ``ref`` in ``settings``) are compared only where both the folder and
     this run have one; an input that is not a local file has none. Where the folder has none, the run resumes
     without that check and records its own; where this run's input has none, the folder's is kept, and the runs
-    after this one are checked against it.
+    after this one are checked against it. The frame rate, which follows from ``src`` by this version's rules, is
+    compared where the folder has one: 0.1.1 and earlier recorded none.
 
     Raises:
         ValueError: naming each setting, and each input file, that differs, if ``seg_dir`` holds segments made with
@@ -270,7 +271,7 @@ def _record_settings(seg_dir: Path, settings: dict[str, Any]) -> None:
             if k in _INPUTS:
                 if old.get(k) and v and old[k] != v:  # named, without the hashes, which would tell the reader nothing
                     changed.append(f"{_INPUTS[k]} is not the file they were made from")
-            elif old.get(k) != v:
+            elif old.get(k) != v and (k != "fps" or k in old):
                 changed.append(f"{k} {old.get(k)!r} (now {v!r})")
         if changed:
             raise ValueError(
@@ -415,6 +416,7 @@ def stabilize_video(
         "sigma": _json_number(sigma),
         "flow_scale": _json_number(flow_scale),
         "frames": _json_number(n),
+        "fps": info.fps,
         "encoder": list(encoder),
     }
     settings.update(src=_fingerprint(src), ref=_fingerprint(ref))  # read before anything is written
@@ -470,6 +472,12 @@ def stabilize_video(
             *(["-t", f"{float(n / Fraction(info.fps)):.6f}"] if max_frames else []),
             # OUT's picture starts at 0: start the sound as much sooner as REF's first frame is after the file's start.
             *(["-itsoffset", f"{-late:.6f}"] if late else []),
+            # To copy a sound, ffmpeg must have read some of it. In a transport stream it can start late: read on, by up
+            # to 200 megabytes or seconds, and not by the 5 megabytes or 7 seconds that ffmpeg reads otherwise.
+            "-probesize",
+            "200M",
+            "-analyzeduration",
+            "200M",
             "-i",
             _ffmpeg_name(ref),
             "-map",

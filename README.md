@@ -150,10 +150,10 @@ comfyui-video-denoise --version
   which ffmpeg reads line by line, could not name them), and be neither SRC nor REF under any spelling (`./graded.mp4`
   is `graded.mp4`, and so is `file:graded.mp4`, ffmpeg's spelling of it where nothing is named so), and SRC and REF must
   have one frame size and length; otherwise the command stops with a usage error before it reads a frame.
-  The frames are written at one steady rate, SRC's (its average rate if they come unevenly, as in many recordings of
-  phones and screens), and REF's sound is copied as it is, from REF's first frame on, so after a gap in REF's timestamps
-  the picture runs ahead of the sound. With `--max-frames N` above zero, longer sound is cut at an audio packet boundary
-  near the end of the picture. Shorter sound leaves the remaining frames silent.
+  The frames are written at one steady rate, SRC's (its average rate if they come unevenly or some were dropped, as in
+  many recordings of phones and screens), and REF's sound is copied as it is, from REF's first frame on, so after a gap
+  in REF's timestamps the picture runs ahead of the sound. With `--max-frames N` above zero, longer sound is cut at an
+  audio packet boundary near the end of the picture. Shorter sound leaves the remaining frames silent.
   OUT is limited-range Rec.709 video with square pixels and without fields. Full-range and BT.601 video is converted.
   Convert HDR video, deinterlace interlaced video and scale video with other pixels (DV, HDV, DVD) yourself first.
   If it is interrupted, run the same command again: it continues after its last complete segment. A rerun with another
@@ -189,9 +189,10 @@ comfyui-video-denoise --version
   default; a cover picture does not count as one. Frame numbers start at zero in display order. The frames counted are
   the ones that ffmpeg gives. They leave out those that a cut keeps only for decoding, those at the start of a cut or a
   recording that need the part before it, an AVI's dropped frames and VP8's hidden ones. Where the container gives no
-  count, or one that may hold such frames, ffprobe reads the whole file to count them, and decodes its first packets, or
+  count, or one that may hold such frames, the whole file is read to count them, and its first packets are decoded, or
   all of them for VP8 and for video coded in fields. A file that broke off or is damaged can give fewer frames than are
-  counted; the commands then stop with an error.
+  counted: `stabilize`, `evaluate` and `identity` then stop with an error, and `review` plays the frames there are,
+  without a word.
 - **File names:** a file whose name ffmpeg and ffprobe would read as an option or a protocol reaches them as that file.
   A relative name that starts with `-`, such as `-clip.mov`, goes after `--`, which ends the options
   (`comfyui-video-denoise evaluate --frames 60 -- graded.mov -clip.mov`), or is written `./-clip.mov`; both work, and so

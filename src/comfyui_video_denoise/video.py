@@ -29,7 +29,9 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import pairwise
+from operator import itemgetter
 from pathlib import Path
+from statistics import median
 from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
@@ -107,9 +109,21 @@ _ANY_ERROR_RATE = ("-max_error_rate", "1")
 # of the streams it uses, and any other at the earliest of all its streams.
 _JUMPING = frozenset(("mpegts", "mpeg", "hls", "ogg"))
 
+# ffprobe where it decodes frames: with as many threads as ffmpeg takes by itself, and not with one.
+_DECODING_FFPROBE = ("ffprobe", "-v", "error", "-threads", "0")
+
 # How many packets, from a file's first keyframe on, probe decodes to find those that give no frame. The frames that
 # need a picture from before a cut follow that keyframe directly, and H.264 and HEVC allow no more than 16 of them.
 _START = 32
+
+# By how many seconds the picture may end before or after its sound, for its rate to count as that of its frames.
+_IN_STEP = 0.1
+
+# How many gaps a video may have for its rate to be that of the frames between them, and not their average rate.
+_FEW_GAPS = 3
+
+# Frames more than this many seconds apart are not a slow stretch of the video but a jump, as ffmpeg takes them too.
+_JUMP = 10
 
 
 @dataclass(frozen=True)
@@ -140,60 +154,142 @@ def _reported_frames(stream: dict[str, Any]) -> int | None:
     return frames
 
 
-def _hides_its_end(path: str | os.PathLike) -> bool:
-    """Return whether the video's last group of pictures has a packet marked for discard.
+def _hides_frames(path: str | os.PathLike, *, reordered: bool) -> bool:
+    """Return whether a packet at the video's start, or in its last group of pictures, is marked for discard.
 
-    An MP4 or MOV hides its last frame if that has no duration, and its count and timing agree all the same.
+    An MP4 or MOV that was cut without encoding marks the packets it keeps only for decoding. They come first, or right
+    after the first keyframe if the video's frames are ``reordered`` (an open group of pictures, see :func:`_lost`). It
+    hides its last frame if that has no duration. Its count and timing can agree all the same.
 
     """
-    entries = ["-read_intervals", "999999%", "-show_entries", "packet=flags:packet_side_data=", "-of", "csv=p=0"]
+    spans = f"%+#{_START if reordered else 1},999999%"
+    entries = ["-read_intervals", spans, "-show_entries", "packet=flags:packet_side_data=", "-of", "csv=p=0"]
     args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
     return "D" in subprocess.run(args, capture_output=True, text=True, check=False).stdout
 
 
-def _frame_rate(path: str | os.PathLike, stream: dict[str, Any], *, fields: bool = False) -> str:
-    """Return the video's base rate, the lowest that fits the time of every frame, or a lower one that fits it better.
+def _frame_rate(
+    path: str | os.PathLike, stream: dict[str, Any], frames: int, seconds: Fraction, *, fields: bool = False
+) -> str:
+    """Return the video's base rate if its frames keep it, else the rate they do keep, or their average rate.
 
-    Where frames come unevenly, as in many recordings of phones and screens, the base rate can be that of the stream's
-    clock, such as 90000 a second. With H.264 coded in fields, it can be the rate of the fields. So if the average is
-    far lower, or the video may be coded in ``fields``, look at the first frames. If nearly all of them are the same
-    number of the base rate's steps apart, the rate follows from that: a gap or a long last frame has lowered the
-    average. Otherwise take the average if it is far lower.
+    The base rate is the lowest that fits the time of every frame. Where frames come unevenly or some were dropped, as
+    in many recordings of phones and screens, it is the rate of the stream's clock, such as 90000 a second, or the one
+    that the frames would have without the gaps. It can be the rate of the fields of an interlaced video. At such a
+    rate the frames do not last as long as the video, and the picture would end before the sound. Then go by the times
+    of the frames, and also where the file states no length. A raw stream has no times, and ffprobe gives any of them an
+    average of 25: then go by how long its packets last.
+
+    Args:
+        path: the video.
+        stream: what ffprobe says of its base rate and its average rate.
+        frames: how many frames it has.
+        seconds: how long it is, or 0 if the file does not say.
+        fields: whether it is H.264 whose packets can hold one field each, so that their times are not the frames'.
 
     """
     base, average = stream["r_frame_rate"], stream.get("avg_frame_rate", "0/0")
-    if "0" in (base.partition("/")[2], average.partition("/")[0]):  # one of them is not known
+    if base.endswith("/0") or frames < 2:
         return base
-    far_lower = Fraction(base) >= Fraction(3, 2) * Fraction(average)
-    if far_lower or fields:
-        steps = Counter(round((b - a) * float(Fraction(base))) for a, b in pairwise(_first_times(path)))
-        step, times = steps.most_common(1)[0] if steps else (0, 0)
-        if step > 0 and times > 0.9 * steps.total():
-            rate = Fraction(base) / step
-            return f"{rate.numerator}/{rate.denominator}"
-    return average if far_lower else base
+    if seconds and not average.startswith("0/"):  # ffprobe can get the length of a slow transport stream wrong
+        seconds = max(seconds, frames / Fraction(average))
+    if not fields and seconds and seconds - frames / Fraction(base) <= min(_IN_STEP, seconds / 10):
+        return base
+    decoded, shown, lasting = _packet_times(path)
+    if fields:
+        decoded = shown = _first_times(path)
+    rate = _rate_of(decoded, shown, Fraction(base))
+    # film can be shown for two and three fields in turn, so a frame can last two and a half steps in the mean
+    if rate is None and (halves := round(2 * lasting * Fraction(base) / frames)):
+        rate = 2 * Fraction(base) / halves
+    if rate is None:
+        return base if average.startswith("0/") else average
+    return f"{rate.numerator}/{rate.denominator}"
+
+
+def _rate_of(decoded: Sequence[float], shown: Sequence[float], base: Fraction) -> Fraction | None:
+    """Return the rate of frames whose times are multiples of ``1 / base``, or None if the times do not tell.
+
+    If most frames are the same step apart, take the rate that follows, provided that it keeps the picture in step with
+    the sound over the whole length, or that there are only a few gaps. Else take the average rate. Look at neighbours
+    first, then at every second frame: film on an NTSC DVD shows its frames for two and three fields in turn.
+
+    Args:
+        decoded: when the frames are decoded, in seconds, in the order they are stored in. Frames that are shown
+            steadily are decoded as steadily, in any order, and where two recordings were joined the time falls back
+            only once.
+        shown: when they are shown.
+        base: the video's base rate.
+
+    """
+    ahead = [b - a for a, b in pairwise(decoded) if b > a]
+    if not ahead:
+        return None
+    jump = max(_JUMP, 10 * median(ahead))
+    ahead = [step for step in ahead if step <= jump]
+    # The first frames are decoded some time before they are shown, and the last ones too. Some may lack that time.
+    lasts = sum(ahead) + max(shown) - max(decoded) - min(shown) + min(decoded)
+    frames = len(ahead) + len(shown) - len(decoded)
+    if lasts <= 0:
+        return None
+    for apart in (1, 2):
+        steps = Counter(round((b - a) * float(base)) for a, b in zip(decoded, decoded[apart:], strict=False))
+        step, steady = max(steps.items(), key=itemgetter(1), default=(0, 0))
+        if step > 0 and steady > steps.total() / 2:
+            rate = base * apart / step
+            in_step = abs(lasts - frames / rate) <= min(_IN_STEP, lasts / 10)
+            if in_step or steps.total() - steady <= _FEW_GAPS:
+                return rate
+    return (frames / Fraction(lasts)).limit_denominator(1001)
+
+
+def _packet_times(path: str | os.PathLike) -> tuple[list[float], list[float], float]:
+    """Return when the video's packets for display are decoded and shown, and how long they last together, in seconds.
+
+    The times are in the order of the packets in the file. An AVI does not say when a packet is shown, and an MPEG
+    program stream says it of some packets only: then the time it is decoded at stands in. Where a file does not say
+    when packets are decoded, it is when they are shown, in order. A raw stream says neither.
+
+    """
+    entries = ["-show_entries", "packet=pts_time,dts_time,duration_time,flags:packet_side_data=", "-of", "csv=p=0"]
+    args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
+    decoded, shown, lasting = [], [], 0.0
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            pts, dts, duration, flags = line.split(",")[:4]
+            if "D" in flags:
+                continue
+            if duration != "N/A":
+                lasting += float(duration)
+            if dts != "N/A":
+                decoded.append(float(dts))
+            if pts != "N/A" or dts != "N/A":
+                shown.append(float(dts if pts == "N/A" else pts))
+    return decoded or sorted(shown), shown, lasting
 
 
 def _first_times(path: str | os.PathLike) -> list[float]:
-    """Return the times, in seconds, of the frames that the video's first packets give, in display order."""
+    """Return when the frames that the video's first packets give are shown, in seconds."""
     entries = ["-read_intervals", "%+#250", "-show_entries", "frame=best_effort_timestamp_time", "-of", "json"]
-    args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
+    args = [*_DECODING_FFPROBE, "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
     data = json.loads(subprocess.run(args, capture_output=True, text=True, check=False).stdout or "{}")
-    times = (frame.get("best_effort_timestamp_time") for frame in data.get("frames", []))
+    times = [frame.get("best_effort_timestamp_time") for frame in data.get("frames", [])]
     return [float(time) for time in times if time is not None]
 
 
 def probe(path: str | os.PathLike) -> VideoInfo:
     """Read the first video stream's size, frame count and frame rate.
 
-    The size is the one ffmpeg decodes to: width and height are swapped for a stream rotated by 90 or 270 degrees,
-    as ffmpeg turns its frames upright.
+    The size is the one ffmpeg decodes to. It turns frames upright, so width and height are swapped for a stream rotated
+    by 90 or 270 degrees. From 7.1 on it leaves out what the file marks as not to be shown (a clean aperture), and
+    ffprobe then lists that as cropped.
 
     Count packets if the container's count is missing, disagrees with the timing or holds more than the frames shown. A
     cut copied from between keyframes can keep earlier packets for decoding without displaying their frames. Leave out
     the packets that give no frame (see :func:`_frames_given`).
 
-    The rate is the stream's base rate, or a lower one where its frames come unevenly (see :func:`_frame_rate`).
+    The rate is the stream's base rate, or a lower one where its frames do not keep that (see :func:`_frame_rate`).
 
     Raises:
         ValueError: "ffprobe cannot read <path>: <reason>", with ffprobe's reason (such as "No such file or
@@ -209,11 +305,10 @@ def probe(path: str | os.PathLike) -> VideoInfo:
             "error",
             "-select_streams",
             _VIDEO,
-            "-read_intervals",
-            "%+#1",
             "-show_entries",
             "stream=width,height,nb_frames,r_frame_rate,avg_frame_rate,time_base,duration_ts"
-            ",codec_name,field_order:stream_side_data=rotation:packet=flags:format=format_name",
+            ",codec_name,field_order,has_b_frames"
+            ":stream_side_data=rotation,crop_top,crop_bottom,crop_left,crop_right:format=format_name,duration",
             "-of",
             "json",
             name,
@@ -231,21 +326,19 @@ def probe(path: str | os.PathLike) -> VideoInfo:
         raise ValueError(f"{path} has no video stream")
     s = streams[0]
     fields = s.get("codec_name") == "h264" and s.get("field_order") != "progressive"
-    # A count that may hold more than the frames shown: with preroll, with an AVI's dropped frames, which it stores as
-    # empty chunks, with VP8's hidden frames, and with a packet for each field.
-    too_many = (
-        any("D" in packet["flags"] for packet in data.get("packets", []))
-        or data["format"]["format_name"] == "avi"
-        or s.get("codec_name") == "vp8"
-        or fields
-    )
-    frames = None if too_many else _reported_frames(s)
-    if frames is None or _hides_its_end(path):
-        frames = _frames_given(path, hidden=s.get("codec_name") == "vp8")
-    width, height = int(s["width"]), int(s["height"])
-    if any(round(d.get("rotation", 0)) % 180 == 90 for d in s.get("side_data_list", [])):
+    # A count that may hold more than the frames shown: with an AVI's dropped frames, which it stores as empty chunks,
+    # with VP8's hidden frames, and with a packet for each field.
+    too_many = data["format"]["format_name"] == "avi" or s.get("codec_name") == "vp8" or fields
+    frames, lost = None if too_many else _reported_frames(s), 0
+    if frames is None or _hides_frames(path, reordered=bool(s.get("has_b_frames"))):
+        frames, lost = _frames_given(path, hidden=s.get("codec_name") == "vp8", fields=fields)
+    sides = s.get("side_data_list", [])
+    width = int(s["width"]) - sum(d.get("crop_left", 0) + d.get("crop_right", 0) for d in sides)
+    height = int(s["height"]) - sum(d.get("crop_top", 0) + d.get("crop_bottom", 0) for d in sides)
+    if any(round(d.get("rotation", 0)) % 180 == 90 for d in sides):
         width, height = height, width
-    return VideoInfo(width, height, frames, _frame_rate(path, s, fields=fields))
+    seconds = int(s.get("duration_ts", 0)) * Fraction(s["time_base"]) or Fraction(data["format"].get("duration", 0))
+    return VideoInfo(width, height, frames, _frame_rate(path, s, frames, seconds, fields=fields and lost > 0))
 
 
 def count_frames(path: str | os.PathLike) -> int:
@@ -260,81 +353,112 @@ def count_frames(path: str | os.PathLike) -> int:
     return _shown_packets(path)[0]
 
 
-def _shown_packets(path: str | os.PathLike) -> tuple[int, int]:
-    """Return :func:`count_frames`' count, and how many packets of any kind come before the first keyframe."""
+def _shown_packets(path: str | os.PathLike) -> tuple[int, int, bool]:
+    """Return :func:`count_frames`' count, the packets before the first keyframe, and whether all are keyframes."""
     entries = ["-show_entries", "packet=flags:packet_side_data=", "-of", "default=nw=1:nk=1"]
     args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
-    shown = before = 0
-    keyframe = False
+    packets = shown = before = keyframes = 0
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         assert process.stdout is not None
         for flags in process.stdout:
-            keyframe = keyframe or b"K" in flags
-            before += not keyframe
+            packets += 1
+            keyframes += b"K" in flags
+            before += not keyframes
             shown += b"D" not in flags
     if process.returncode or not shown:
-        return -1, 0
-    return shown, before if keyframe else 0
+        return -1, 0, False
+    return shown, before if keyframes else 0, keyframes == packets
 
 
-def _frames_given(path: str | os.PathLike, *, hidden: bool = False) -> int:
-    """Count the frames that ffmpeg gives for the video, decoding as little of it as that takes (-1 if ffprobe cannot).
+def _frames_given(path: str | os.PathLike, *, hidden: bool = False, fields: bool = False) -> tuple[int, int]:
+    """Count the frames that ffmpeg gives for the video, and the packets that give none, decoding little of it.
+
+    The first count is -1 if ffprobe cannot count them.
 
     Read the flags of all packets, but decode only the start. Decode the whole file where packets give no frame after
-    the start as well, or where ``hidden`` ones can come anywhere.
+    the start as well, or where ``hidden`` ones can come anywhere. Decode nothing where every packet is a keyframe, as
+    in ProRes video, unless packets can hold one of the ``fields`` of a frame.
 
     """
-    shown, before = _shown_packets(path)
-    if shown < 0:
-        return shown
-    lost = _lost(path, before + 2 * _START)
+    shown, before, keyframes_only = _shown_packets(path)
+    if shown < 0 or (keyframes_only and not (hidden or fields)):
+        return shown, 0
+    lost = 0 if hidden else _lost(path, before + 2 * _START)
     if hidden or (lost and lost != _lost(path, before + _START)):
-        lost = _lost(path)
-    return shown - lost
+        lost = shown - (_decoded_frames(path) or shown)
+    return shown - lost, lost
 
 
-def _lost(path: str | os.PathLike, packets: int | None = None) -> int:
-    """Return how many packets for display give no frame, among the video's first ``packets`` or all of them.
+def _decoded_frames(path: str | os.PathLike) -> int:
+    """Return how many frames ffmpeg gives for the video, by decoding all of it."""
+    args = ["ffmpeg", "-v", "error", "-nostats", "-progress", "-", "-i", _ffmpeg_name(path), "-map", f"0:{_VIDEO}"]
+    output = [*_ANY_ERROR_RATE, "-fps_mode", "passthrough", "-f", "null", "-"]
+    progress = subprocess.run([*args, *output], capture_output=True, text=True, check=False).stdout
+    return max((int(n) for n in re.findall(r"^frame=\s*(\d+)", progress, re.MULTILINE)), default=0)
+
+
+def _lost(path: str | os.PathLike, packets: int) -> int:
+    """Return how many packets for display give no frame, among the video's first ``packets``.
 
     A stream that was cut without encoding begins at a keyframe, but the frames right after it in the file can come
     before it in display order and need a picture from before the cut (an open group of pictures, as x265 makes them by
     default). A recording can begin between two keyframes. ffmpeg drops such frames. An MP4 or MOV cut marks them for
-    discard; other containers do not. H.264 coded in fields has two packets for a frame, and VP8 packets with a hidden
-    frame. Where nothing can be decoded, return 0: reading the file then says what is wrong.
+    discard; other containers do not. H.264 coded in fields has two packets for a frame. Where nothing can be decoded,
+    return 0: reading the file then says what is wrong.
 
     """
-    span = ["-read_intervals", f"%+#{packets}"] if packets else []
+    span = ["-read_intervals", f"%+#{packets}", "-count_frames"]
     entries = ["-show_entries", "stream=nb_read_frames:packet=flags:packet_side_data=", "-of", "json"]
-    args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *span, "-count_frames", *entries, _ffmpeg_name(path)]
-    data = json.loads(subprocess.run(args, capture_output=True, text=True, check=False).stdout or "{}")
-    shown = sum("D" not in packet["flags"] for packet in data.get("packets", []))
-    decoded = sum(int(stream.get("nb_read_frames", 0)) for stream in data.get("streams", []))
-    return shown - decoded if 0 < decoded < shown else 0
+    shown = decoded = 0
+    # Several threads are faster, but with them ffprobe also leaves out the good frames next to a damaged one that is
+    # among the last: if any are missing, count again with one.
+    for threads in ("0", "1"):
+        args = ["ffprobe", "-v", "error", "-threads", threads, "-select_streams", _VIDEO, *span, *entries]
+        run = subprocess.run([*args, _ffmpeg_name(path)], capture_output=True, text=True, check=False)
+        data = json.loads(run.stdout or "{}")
+        shown = sum("D" not in packet["flags"] for packet in data.get("packets", []))
+        decoded = sum(int(stream.get("nb_read_frames", 0)) for stream in data.get("streams", []))
+        if decoded >= shown:
+            return 0
+    return shown - decoded if decoded else 0
 
 
-def _picture_start(path: str | os.PathLike) -> tuple[float, bool]:
+def _picture_start(path: str | os.PathLike, *, tracks: int | None = None) -> tuple[float, bool]:
     """Return how many seconds after the start of the file the video's first frame is, and whether its times may jump.
 
     The start is where ffmpeg starts the file when it uses its video and its sound. The first frame comes later where
     the sound starts first, as in many transport streams and in a fragmented MP4 with B-frames, and where the first
     packets give no frame, as in a cut or a recording (see :func:`_lost`).
 
+    Args:
+        path: the video.
+        tracks: how many of its audio tracks are used, from the first on; None for all.
+
     """
-    entries = ["-show_entries", "format=format_name,start_time:stream=codec_type,start_time", "-of", "json"]
-    args = ["ffprobe", "-v", "error", *entries, _ffmpeg_name(path)]
+    wanted = "format=format_name,start_time:stream=codec_type,start_time:stream_disposition=attached_pic"
+    args = ["ffprobe", "-v", "error", "-show_entries", wanted, "-of", "json", _ffmpeg_name(path)]
     data = json.loads(subprocess.run(args, capture_output=True, check=True).stdout)
     jumps = not _JUMPING.isdisjoint(data["format"]["format_name"].split(","))
-    used = [s for s in data["streams"] if jumps and s["codec_type"] in ("video", "audio")] or [data["format"]]
+    kinds: dict[str | None, list[dict[str, Any]]] = {}
+    for s in data["streams"]:  # ffprobe names no kind for some streams, such as the applications in a TV recording
+        if not s.get("disposition", {}).get("attached_pic"):
+            kinds.setdefault(s.get("codec_type"), []).append(s)
+    used = [*kinds.get("video", [])[:1], *kinds.get("audio", [])[:tracks]] if jumps else [data["format"]]
     start = min((float(s["start_time"]) for s in used if "start_time" in s), default=0.0)
-    return float(_first_frame(path, "best_effort_timestamp_time") or start) - start, jumps
+    return float(_first_frame(path, "best_effort_timestamp_time", 2 * _START) or start) - start, jumps
 
 
-def _first_frame(path: str | os.PathLike, entry: str) -> str | None:
-    """Return what ffprobe says of the first frame that the video gives under ``entry``, or None if it says nothing."""
-    for packets in (2 * _START, 32 * _START, None):  # all of them if a recording's first keyframe is that late
+def _first_frame(path: str | os.PathLike, entry: str, *packets_first: int) -> str | None:
+    """Return what ffprobe says of the first frame that the video gives under ``entry``, or None if it says nothing.
+
+    Decode as many packets as ``packets_first`` says, one number after the other, until they give a frame, and then
+    more: a recording's first keyframe can be late.
+
+    """
+    for packets in (*packets_first, 32 * _START, None):
         span = ["-read_intervals", f"%+#{packets}"] if packets else []
         entries = [*span, "-show_entries", f"frame={entry}", "-of", "json"]
-        args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
+        args = [*_DECODING_FFPROBE, "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
         frames = json.loads(subprocess.run(args, capture_output=True, check=False).stdout or "{}").get("frames")
         if frames:
             return frames[0].get(entry)
@@ -571,6 +695,7 @@ def write_prores(frames: torch.Tensor, path: str | os.PathLike, fps: str) -> Non
     converted.
 
     Raises:
+        ValueError: "the frames have <n> channels, not 3", if they are not RGB.
         RuntimeError: "ffmpeg failed writing <path>", if ffmpeg fails, also when it exits before it has taken every
             frame (as for a folder that does not exist; ffmpeg's own message is on stderr). Whatever happens, its
             input is closed and it is waited for.
@@ -578,7 +703,9 @@ def write_prores(frames: torch.Tensor, path: str | os.PathLike, fps: str) -> Non
     """
     import torch
 
-    n, height, width, _ = frames.shape
+    n, height, width, channels = frames.shape
+    if channels != 3:
+        raise ValueError(f"the frames have {channels} channels, not 3")
     p = subprocess.Popen(
         [
             "ffmpeg",
@@ -716,9 +843,14 @@ def _luma_filter(path: str | os.PathLike) -> str:
     be one that ffmpeg refuses to convert, as in ProRes video whose header leaves the matrix at 0.
 
     """
-    if _first_frame(path, "color_space") in _CONVERTED_MATRICES:
+    matrix = _first_frame(path, "color_space", 1, 2 * _START)
+    if matrix in _CONVERTED_MATRICES:
         return "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd"
-    return "scale=in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv"
+    if matrix == "bt709":  # and by each later frame's own tag, which differs where recordings were joined
+        return "scale=out_color_matrix=bt709:out_range=tv"
+    # From 7.1 on, ffmpeg refuses frames with one of the other tags, such as YCgCo, whatever in_color_matrix says.
+    retag = "" if matrix in (None, "unknown", "reserved", "gbr") else "setparams=colorspace=bt709,"
+    return f"{retag}scale=in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv"
 
 
 def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, height: int, first: int, n: int) -> None:
@@ -958,8 +1090,9 @@ class SegmentWriter:
         require grad: it is detached and taken to the CPU first.
 
         Raises:
-            ValueError: "frame <t> holds values that are not finite (NaN or infinite)", if it does. Nothing of the frame
-                is encoded, so its segment is never finished; leaving the ``with`` block drops it.
+            ValueError: "frame <t> has the shape <its shape>, not <the writer's>", or "frame <t> holds values that are
+                not finite (NaN or infinite)". Nothing of the frame is encoded, so its segment is never finished;
+                leaving the ``with`` block drops it.
             RuntimeError: if ``t`` is outside the video or out of order, if a finished segment has the wrong frame
                 count, or if the encoder fails ("encoder failed on <segment file>"). Leaving the ``with`` block drops
                 the unfinished segment, even if the encoder exited before taking every frame.
@@ -969,6 +1102,8 @@ class SegmentWriter:
             raise RuntimeError(f"frame {t} is outside a video of {self.n} frames")
         if self.next is not None and t != self.next:
             raise RuntimeError(f"segment writer expected frame {self.next}, got {t}")
+        if tuple(frame.shape) != (self.height, self.width, 3):
+            raise ValueError(f"frame {t} has the shape {tuple(frame.shape)}, not {(self.height, self.width, 3)}")
         x = _encoder_frame(frame).numpy()
         if not np.isfinite(x).all():
             raise ValueError(f"frame {t} holds values that are not finite (NaN or infinite)")
