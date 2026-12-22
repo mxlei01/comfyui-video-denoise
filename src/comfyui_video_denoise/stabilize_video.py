@@ -45,12 +45,14 @@ import torch
 from .raft import load_raft
 from .stabilize import FlowModel, check_flow_scale, stabilize_iter
 from .video import (
+    _VIDEO,
     BT709_TAGS,
     NVENC_HEVC,
     SegmentWriter,
     StreamFrames,
     VideoInfo,
     _ffmpeg_name,
+    _picture_start,
     _same_file,
     check_output,
     count_frames,
@@ -451,6 +453,7 @@ def stabilize_video(
     lst = seg_dir / "concat.txt"
     lst.write_bytes(os.fsencode("".join(_join_entry(p, lst) for p in chain)))  # in the encoding of file names
     tmp = _partial(out)
+    late, jumps = _picture_start(ref)
     r = subprocess.run(
         [
             "ffmpeg",
@@ -465,6 +468,8 @@ def stabilize_video(
             _ffmpeg_name(lst),
             # Limit only REF. With -shortest a short audio track also cuts frames from the joined video.
             *(["-t", f"{float(n / Fraction(info.fps)):.6f}"] if max_frames else []),
+            # OUT's picture starts at 0: start the sound as much sooner as REF's first frame is after the file's start.
+            *(["-itsoffset", f"{-late:.6f}"] if late else []),
             "-i",
             _ffmpeg_name(ref),
             "-map",
@@ -480,6 +485,8 @@ def stabilize_video(
             "-movflags",
             "+faststart",
             _ffmpeg_name(tmp, output=True),
+            # Where times may jump, ffmpeg would start REF at its sound: use one packet of its picture as well.
+            *(["-map", f"1:{_VIDEO}", "-c", "copy", "-frames:v", "1", "-f", "null", "-"] if jumps else []),
         ],
         check=False,
     )

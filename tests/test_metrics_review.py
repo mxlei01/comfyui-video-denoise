@@ -2412,6 +2412,40 @@ def test_review_takes_an_excerpt_before_damaged_frames(tmp_path: Path) -> None:
     assert probe(out).frames == 24
 
 
+@needs_font
+@pytest.mark.parametrize(("late", "first"), [("sound", 0), ("sound", 5), ("picture", 0), ("picture", 5)])
+def test_whole_clip_review_keeps_the_sound_in_step_where_refs_picture_and_sound_start_apart(
+    tmp_path: Path, late: str, first: int
+) -> None:
+    """Check that the sound keeps its place under REF's picture where one of them starts 0.4 seconds after the other.
+
+    The sound is quiet for its first second. A whole-clip review from frame ``first`` on plays its tone that much
+    sooner, and as much sooner or later as REF does.
+
+    """
+    ref, out = tmp_path / "ref.mp4", tmp_path / "out.mp4"
+    picture = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=3"]
+    sound = ["-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)*gte(t\\,1):sample_rate=48000:duration=3"]
+    delay = ["-itsoffset", "0.4"]
+    inputs = [*delay, *picture, *sound] if late == "picture" else [*picture, *delay, *sound]
+    encode = ["-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "aac"]  # no frames repeated for the late start
+    subprocess.run(["ffmpeg", "-v", "error", *inputs, *encode, str(ref)], check=True)
+    review.split(review.Panel(ref, "REF", first), review.Panel(ref, "SAME", first), out, width=128, height=96)
+    pcm = ["-map", "0:a", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-f", "f32le", "-"]  # from 0 seconds on
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), *pcm], capture_output=True, check=True).stdout
+    onset = int(np.argmax(np.abs(np.frombuffer(raw, np.float32)) > 0.1)) / 48000
+    assert onset == pytest.approx(1 + (0.4 if late == "sound" else -0.4) - first / 25, abs=0.01)
+
+
+@needs_font
+def test_review_of_whole_clips_plays_them_once_whatever_loops_says(tmp_path: Path) -> None:
+    """Check that ``loops`` counts only for an excerpt: a whole clip is written with 0 as well."""
+    ramp = _ramp(tmp_path / "ramp.mov", 64, 48)  # 10 frames
+    out = tmp_path / "out.mp4"
+    review.split(review.Panel(ramp.path, "REF"), ramp, out, width=64, height=48, loops=0)
+    assert probe(out).frames == 10
+
+
 @pytest.mark.parametrize("loops", [0, -1])
 def test_review_refuses_nonpositive_excerpt_plays(tmp_path: Path, loops: int) -> None:
     """Refuse zero plays before starting ffmpeg, where a repeat count of -1 would loop forever."""

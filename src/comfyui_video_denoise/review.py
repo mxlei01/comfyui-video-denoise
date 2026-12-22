@@ -31,7 +31,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from . import config
-from .video import _ANY_ERROR_RATE, _VIDEO, _ffmpeg_name, check_output, probe
+from .video import _ANY_ERROR_RATE, _VIDEO, _ffmpeg_name, _picture_start, check_output, probe
 
 # The Rec.709 primaries and transfer, set on the frames of every review: the encoder takes them from there into the
 # stream and the muxer into the container, whatever the inputs were tagged (from ffmpeg 7.1 on, an encode ignores the
@@ -222,9 +222,9 @@ class _Window:
         """
         if self.n or not _has_audio(p.path):
             return None
-        if not p.first:
-            return ""
-        return f"atrim=start={float(p.first / Fraction(self.fps)):.6f},asetpts=PTS-STARTPTS,"
+        start = _picture_start(p.path)[0] + float(p.first / Fraction(self.fps))
+        # not PTS-STARTPTS, which would pull a sound that begins later than that to the start of the picture
+        return f"atrim=start={start:.6f},asetpts=PTS-{start:.6f}/TB," if start else ""
 
     def end(self, frames: int) -> str:
         """Return the audio filter that ends the sound with a picture of ``frames`` frames, ``frames / fps`` seconds in.

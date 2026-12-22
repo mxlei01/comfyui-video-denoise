@@ -3,6 +3,8 @@
 The tests at the end check which files a whole-file run keeps, deletes and refuses next to its output.
 """
 
+import json
+import math
 import os
 import re
 import shutil
@@ -23,6 +25,7 @@ from comfyui_video_denoise.video import (
     SegmentWriter,
     VideoInfo,
     count_frames,
+    probe,
     read_frames,
     write_prores,
 )
@@ -207,9 +210,18 @@ def test_small_frames_are_padded_to_the_size_raft_needs() -> None:
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize(("sound", "limit", "heard"), [(0.2, 12, 0.2), (0.8, 12, 0.48), (0.8, 0, 0.8)])
-def test_frame_limit_cuts_only_longer_audio(
-    tmp_path: Path, zero_raft: ZeroFlowRaft, sound: float, limit: int, heard: float
+@pytest.mark.parametrize(
+    ("fps", "sound", "limit", "heard"),
+    [
+        ("25/1", 0.2, 12, 0.2),
+        ("25/1", 0.8, 12, 0.48),
+        ("25/1", 0.8, 0, 0.8),
+        ("25/1", 0.8, 16, 0.64),  # all of the frames
+        ("60000/1001", 0.8, 12, 12 * 1001 / 60000),
+    ],
+)
+def test_frame_limit_cuts_only_longer_audio(  # noqa: PLR0913 (one argument for each column)
+    tmp_path: Path, zero_raft: ZeroFlowRaft, fps: str, sound: float, limit: int, heard: float
 ) -> None:
     """Keep all requested frames with short audio and cut longer audio only on a frame-limited run.
 
@@ -218,7 +230,7 @@ def test_frame_limit_cuts_only_longer_audio(
     """
     src, ref = tmp_path / "src.mov", tmp_path / "ref.mov"
     _, frames = noisy_static(n=16)
-    write_prores(frames, src, "25/1")
+    write_prores(frames, src, fps)
     tone = ["-f", "lavfi", "-i", f"sine=sample_rate=48000:duration={sound}"]
     subprocess.run(["ffmpeg", "-v", "error", "-i", src, *tone, "-c:v", "copy", "-c:a", "aac", ref], check=True)
     out = stabilize_video(
@@ -236,6 +248,90 @@ def test_frame_limit_cuts_only_longer_audio(
     [audio] = ffprobe_streams(out, "codec_name,duration", select="a")
     assert audio["codec_name"] == "aac"
     assert float(audio["duration"]) == pytest.approx(heard, abs=1024 / 48000)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("late", ["picture", "sound"])
+@pytest.mark.parametrize("suffix", [".mp4", ".ts"])
+@pytest.mark.parametrize("limit", [0, 12])
+def test_the_sound_stays_in_step_where_refs_picture_and_sound_start_apart(
+    tmp_path: Path, zero_raft: ZeroFlowRaft, suffix: str, late: str, limit: int
+) -> None:
+    """Check that the sound is as far from the picture in OUT as in REF, whichever of them starts 0.4 seconds later."""
+    src, ref = tmp_path / "src.mov", tmp_path / f"ref{suffix}"
+    _, frames = noisy_static(n=16)
+    write_prores(frames, src, "25/1")
+    tone = ["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"]
+    delay = ["-itsoffset", "0.4"]
+    inputs = [*delay, "-i", src, *tone] if late == "picture" else ["-i", src, *delay, *tone]
+    encode = ["-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "aac"]  # no frames repeated for the late start
+    subprocess.run(["ffmpeg", "-v", "error", *inputs, *encode, ref], check=True)
+    out = stabilize_video(
+        src,
+        ref,
+        tmp_path / "out.mp4",
+        max_frames=limit,
+        radius=1,
+        device="cpu",
+        raft=zero_raft,
+        encoder=X265_MAIN10,
+        torch_threads=torch.get_num_threads(),
+    )
+
+    def sound(path: Path) -> list[float]:
+        """Return when each packet of the sound starts, in seconds after the picture does."""
+        args = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time", "-of", "json"]
+        packets = json.loads(subprocess.run([*args, path], capture_output=True, check=True).stdout)["packets"]
+        [video] = ffprobe_streams(path, "start_time", select="v")
+        return [float(p["pts_time"]) - float(video["start_time"]) for p in packets]
+
+    kept = [t for t in sound(ref) if t < (limit or math.inf) / 25]
+    assert sound(out)[-1] == pytest.approx(kept[-1], abs=0.002)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name", ["cut.mkv", "cut.ts", "recording.ts"])
+def test_the_sound_stays_in_step_where_refs_first_frames_cannot_be_decoded(
+    tmp_path: Path, zero_raft: ZeroFlowRaft, name: str
+) -> None:
+    """Check a cut and a recording that begin with frames that need the part before them: a beep stays at its flash.
+
+    The sound starts at the beginning all the same, before the first frame that ffmpeg gives. It may be off by a packet
+    (1024 samples, 21 ms) after a cut, which is less than a frame.
+
+    """
+    full, ref, src = tmp_path / f"full{Path(name).suffix}", tmp_path / name, tmp_path / "src.mov"
+    white = "drawbox=t=fill:color=white:enable='between(n,60,62)'"
+    picture = ["-f", "lavfi", "-i", f"color=black:size=128x96:rate=25:duration=3,noise=alls=3,{white}"]
+    beep = ["-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*880*t)*gte(t\\,2.4):sample_rate=48000:duration=3"]
+    hevc = ["-c:v", "libx265", "-x265-params", "log-level=error:keyint=25:min-keyint=25:scenecut=0"]
+    h264 = ["-c:v", "libx264", "-g", "25", "-sc_threshold", "0"]
+    encode = [*(h264 if name == "recording.ts" else hevc), "-c:a", "aac"]
+    subprocess.run(["ffmpeg", "-v", "error", *picture, *beep, *encode, str(full)], check=True)
+    if name == "recording.ts":
+        packets = full.read_bytes()
+        ref.write_bytes(packets[len(packets) // 188 // 6 * 188 :])  # from a sixth of it on, in whole packets
+    else:
+        subprocess.run(["ffmpeg", "-v", "error", "-ss", "1.2", "-i", str(full), "-c", "copy", str(ref)], check=True)
+    info = probe(ref)
+    assert info.frames < count_frames(ref)
+    write_prores(read_frames(ref, 0, info.frames, 128, 96), src, "25/1")
+    out = stabilize_video(
+        src,
+        ref,
+        tmp_path / "out.mp4",
+        radius=1,
+        device="cpu",
+        raft=zero_raft,
+        encoder=X265_MAIN10,
+        torch_threads=torch.get_num_threads(),
+    )
+    flash = int((read_frames(out, 0, info.frames, 128, 96).mean(dim=(1, 2, 3)) > 0.5).nonzero()[0]) / 25
+    pcm = ["-map", "0:a", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-f", "f32le", "-"]
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), *pcm], capture_output=True, check=True).stdout
+    onset = int(np.argmax(np.abs(np.frombuffer(raw, np.float32)) > 0.1)) / 48000
+    assert flash > 0
+    assert onset == pytest.approx(flash, abs=0.03)
 
 
 @pytest.fixture

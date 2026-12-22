@@ -99,6 +99,10 @@ _VIDEO = "V:0"
 # with status 69 all the same.
 _ANY_ERROR_RATE = ("-max_error_rate", "1")
 
+# The formats whose timestamps may jump (AVFMT_TS_DISCONT in libavformat). ffmpeg starts such an input at the earliest
+# of the streams it uses, and any other at the earliest of all its streams.
+_JUMPING = frozenset(("mpegts", "mpeg", "hls", "ogg"))
+
 # How many packets, from a file's first keyframe on, probe decodes to find those that give no frame. The frames that
 # need a picture from before a cut follow that keyframe directly, and H.264 and HEVC allow no more than 16 of them.
 _START = 32
@@ -302,6 +306,30 @@ def _lost(path: str | os.PathLike, packets: int | None = None) -> int:
     shown = sum("D" not in packet["flags"] for packet in data.get("packets", []))
     decoded = sum(int(stream.get("nb_read_frames", 0)) for stream in data.get("streams", []))
     return shown - decoded if 0 < decoded < shown else 0
+
+
+def _picture_start(path: str | os.PathLike) -> tuple[float, bool]:
+    """Return how many seconds after the start of the file the video's first frame is, and whether its times may jump.
+
+    The start is where ffmpeg starts the file when it uses its video and its sound. The first frame comes later where
+    the sound starts first, as in many transport streams and in a fragmented MP4 with B-frames, and where the first
+    packets give no frame, as in a cut or a recording (see :func:`_lost`).
+
+    """
+    ffprobe = ["ffprobe", "-v", "error", "-of", "json"]
+    entries = ["-show_entries", "format=format_name,start_time:stream=codec_type,start_time"]
+    data = json.loads(subprocess.run([*ffprobe, *entries, _ffmpeg_name(path)], capture_output=True, check=True).stdout)
+    jumps = not _JUMPING.isdisjoint(data["format"]["format_name"].split(","))
+    used = [s for s in data["streams"] if jumps and s["codec_type"] in ("video", "audio")] or [data["format"]]
+    start = min((float(s["start_time"]) for s in used if "start_time" in s), default=0.0)
+    entries = ["-select_streams", _VIDEO, "-show_entries", "frame=best_effort_timestamp_time"]
+    for packets in (2 * _START, 32 * _START, None):  # all of them if a recording's first keyframe is that late
+        span = ["-read_intervals", f"%+#{packets}"] if packets else []
+        args = [*ffprobe, *span, *entries, _ffmpeg_name(path)]
+        frames = json.loads(subprocess.run(args, capture_output=True, check=False).stdout or "{}").get("frames")
+        if frames:
+            return float(frames[0].get("best_effort_timestamp_time", start)) - start, jumps
+    return 0.0, jumps
 
 
 def ffmpeg_has(kind: str, name: str) -> bool:
