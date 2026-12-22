@@ -24,9 +24,10 @@ Requirements:
   package: PyTorch publishes no macOS x86_64 wheels for torch 2.4 or newer. Windows is untested, and `evaluate` cannot
   run there: it measures in processes started from a fork server, which Windows lacks.
 - ffmpeg and ffprobe 5.1 or newer on the `PATH` for everything that reads or writes video files: the readers use
-  `-fps_mode`, which 5.1 added. The package is tested with ffmpeg 6.1, 7.1, 8.1 and 9.0 (7.1 and 9.0 next to ffprobe
-  8.1). Without them, `stabilize`, `evaluate`, `identity` and `review` stop with a usage error that names what is
-  missing. The ComfyUI node works on ComfyUI's frames and needs neither.
+  `-fps_mode`, which 5.1 added. Both should be of one version, as ffprobe counts the frames that ffmpeg gives, and
+  versions differ on damaged and cut files. The package is tested with ffmpeg 6.1, 7.1, 8.1 and 9.0 (7.1 and 9.0 next to
+  ffprobe 8.1). Without them, `stabilize`, `evaluate`, `identity` and `review` stop with a usage error that names what
+  is missing. The ComfyUI node works on ComfyUI's frames and needs neither.
 - For the review videos, which caption every panel and are H.264: ffmpeg's `drawtext` filter and `libx264` encoder,
   which some builds leave out (`ffmpeg -filters` and `ffmpeg -encoders` list them when they are there), and a font file.
   Set `COMFYUI_VIDEO_DENOISE_FONT` to the font path if the default DejaVu Sans Bold is unavailable. Without a file at
@@ -150,9 +151,9 @@ comfyui-video-denoise --version
   is `graded.mp4`, and so is `file:graded.mp4`, ffmpeg's spelling of it where nothing is named so), and SRC and REF must
   have one frame size and length; otherwise the command stops with a usage error before it reads a frame.
   The frames are written at one steady rate, SRC's (its average rate if they come unevenly, as in many recordings of
-  phones and screens), and REF's sound is copied as it is, so after a gap in REF's timestamps the picture runs ahead of
-  the sound. With `--max-frames N` above zero, longer sound is cut at an audio packet boundary near the end of the
-  picture. Shorter sound leaves the remaining frames silent.
+  phones and screens), and REF's sound is copied as it is, from REF's first frame on, so after a gap in REF's timestamps
+  the picture runs ahead of the sound. With `--max-frames N` above zero, longer sound is cut at an audio packet boundary
+  near the end of the picture. Shorter sound leaves the remaining frames silent.
   OUT is Rec.709 video with square pixels and without fields, and nothing is converted to that: convert HDR video,
   deinterlace interlaced video and scale video with other pixels (DV, HDV, DVD) first.
   If it is interrupted, run the same command again: it continues after its last complete segment. A rerun with another
@@ -250,12 +251,12 @@ comfyui-video-denoise --version
   of half the frame size from every video. Without `--frames`, every video plays from its `@FIRST` frame to its end
   (in `sbs` and `grid`, until the shortest one ends), with the reference's sound from the same point until the picture
   ends (in `ab`, under each video until that video ends), or silent if the reference has none; with `--frames N`, each
-  plays its frames FIRST to FIRST+N-1, looped and silent. The sound is lined up by time (FIRST/fps seconds into the
-  reference), the picture by frame number, so a reference with a gap in its timestamps gets its sound out of step from
-  the gap on (from the start, if the gap comes before `@FIRST`). A `@FIRST` past the end of its file stops the command
-  before it writes anything, with a usage error that names the file. `--out` must end in `.mp4`, be in a folder that
-  exists and takes new files, and not be one of the videos under any spelling; otherwise the command stops with a
-  usage error before it reads a video. Labels are only captions here and may repeat.
+  plays its frames FIRST to FIRST+N-1, looped and silent. The sound is lined up by time (FIRST/fps seconds after the
+  reference's first frame), the picture by frame number, so a reference with a gap in its timestamps gets its sound out
+  of step from the gap on (from the start, if the gap comes before `@FIRST`). A `@FIRST` past the end of its file stops
+  the command before it writes anything, with a usage error that names the file. `--out` must end in `.mp4`, be in a
+  folder that exists and takes new files, and not be one of the videos under any spelling; otherwise the command stops
+  with a usage error before it reads a video. Labels are only captions here and may repeat.
 
 `comfyui-video-denoise --help` and `comfyui-video-denoise <command> --help` list every option. The known limits are
 listed in [issue #1](https://github.com/mxlei01/comfyui-video-denoise/issues/1).

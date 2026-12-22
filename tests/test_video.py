@@ -1174,6 +1174,26 @@ def test_segment_writer_checks_frame_order_between_segments_and_after_abort(tmp_
     assert sorted(p.name for p in tmp_path.iterdir()) == ["000003-000005.mp4", "000005-000007.mp4"]
 
 
+def test_segment_writer_goes_on_after_its_log_failed(tmp_path: Path) -> None:
+    """Check a log that raises when a segment is finished, as a full disk makes it: the segment is kept, and closed."""
+    failures = [OSError("no space left")]
+
+    def log(message: str) -> None:
+        """Raise the error the first time only."""
+        if failures:
+            raise failures.pop()
+
+    frame = torch.full((48, 64, 3), 0.5)
+    writer = SegmentWriter(tmp_path, 64, 48, "25/1", 4, 2, X265_MAIN10, log)
+    writer.write(0, frame)
+    with pytest.raises(OSError, match="no space left"):
+        writer.write(1, frame)
+    assert not writer.busy
+    writer.write(2, frame)
+    writer.write(3, frame)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["000000-000002.mp4", "000002-000004.mp4"]
+
+
 def test_segment_writer_keeps_levels_colours_and_frame_rate(tmp_path: Path) -> None:
     """Check a segment's frame rate and Rec.709 tags (per frame and in the container), and its greys and colours.
 
