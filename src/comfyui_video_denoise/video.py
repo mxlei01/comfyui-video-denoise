@@ -320,20 +320,25 @@ def _picture_start(path: str | os.PathLike) -> tuple[float, bool]:
     packets give no frame, as in a cut or a recording (see :func:`_lost`).
 
     """
-    ffprobe = ["ffprobe", "-v", "error", "-of", "json"]
-    entries = ["-show_entries", "format=format_name,start_time:stream=codec_type,start_time"]
-    data = json.loads(subprocess.run([*ffprobe, *entries, _ffmpeg_name(path)], capture_output=True, check=True).stdout)
+    entries = ["-show_entries", "format=format_name,start_time:stream=codec_type,start_time", "-of", "json"]
+    args = ["ffprobe", "-v", "error", *entries, _ffmpeg_name(path)]
+    data = json.loads(subprocess.run(args, capture_output=True, check=True).stdout)
     jumps = not _JUMPING.isdisjoint(data["format"]["format_name"].split(","))
     used = [s for s in data["streams"] if jumps and s["codec_type"] in ("video", "audio")] or [data["format"]]
     start = min((float(s["start_time"]) for s in used if "start_time" in s), default=0.0)
-    entries = ["-select_streams", _VIDEO, "-show_entries", "frame=best_effort_timestamp_time"]
+    return float(_first_frame(path, "best_effort_timestamp_time") or start) - start, jumps
+
+
+def _first_frame(path: str | os.PathLike, entry: str) -> str | None:
+    """Return what ffprobe says of the first frame that the video gives under ``entry``, or None if it says nothing."""
     for packets in (2 * _START, 32 * _START, None):  # all of them if a recording's first keyframe is that late
         span = ["-read_intervals", f"%+#{packets}"] if packets else []
-        args = [*ffprobe, *span, *entries, _ffmpeg_name(path)]
+        entries = [*span, "-show_entries", f"frame={entry}", "-of", "json"]
+        args = ["ffprobe", "-v", "error", "-select_streams", _VIDEO, *entries, _ffmpeg_name(path)]
         frames = json.loads(subprocess.run(args, capture_output=True, check=False).stdout or "{}").get("frames")
         if frames:
-            return float(frames[0].get("best_effort_timestamp_time", start)) - start, jumps
-    return 0.0, jumps
+            return frames[0].get(entry)
+    return None
 
 
 def ffmpeg_has(kind: str, name: str) -> bool:
@@ -711,10 +716,7 @@ def _luma_filter(path: str | os.PathLike) -> str:
     be one that ffmpeg refuses to convert, as in ProRes video whose header leaves the matrix at 0.
 
     """
-    span = ["-select_streams", _VIDEO, "-read_intervals", f"%+#{_START}"]
-    args = ["ffprobe", "-v", "error", *span, "-show_entries", "frame=color_space", "-of", "json", _ffmpeg_name(path)]
-    data = json.loads(subprocess.run(args, capture_output=True, text=True, check=False).stdout or "{}")
-    if any(frame.get("color_space") in _CONVERTED_MATRICES for frame in data.get("frames", [])[:1]):
+    if _first_frame(path, "color_space") in _CONVERTED_MATRICES:
         return "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd"
     return "scale=in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv"
 

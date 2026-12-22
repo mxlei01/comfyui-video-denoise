@@ -2444,6 +2444,20 @@ def test_decode_luma_gives_the_rec709_luma_of_any_video(
     assert measured == pytest.approx(64 + 876 * rgb @ [0.2126, 0.7152, 0.0722], abs=8)  # to two 8-bit levels
 
 
+def test_decode_luma_converts_a_recording_whose_first_keyframe_is_late(tmp_path: Path) -> None:
+    """Check that BT.601 video is converted by the tag of its first frame, however many packets come before that."""
+    whole, late = tmp_path / "whole.ts", tmp_path / "late.ts"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=5", "-pix_fmt", "yuv420p"]
+    encode = ["-c:v", "libx264", "-g", "100", "-sc_threshold", "0", *_BT601]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(whole)], check=True)
+    data = whole.read_bytes()
+    late.write_bytes(data[188 * (len(data) // 188 // 10) :])  # without the first keyframe, so it begins at frame 100
+    assert probe(late).frames == 25
+    decode_luma(whole, tmp_path / "whole.npy", 128, 96, 100, 3)
+    decode_luma(late, tmp_path / "late.npy", 128, 96, 0, 3)
+    assert np.array_equal(np.load(tmp_path / "late.npy"), np.load(tmp_path / "whole.npy"))
+
+
 def test_decode_luma_reads_prores_whose_header_names_no_matrix(tmp_path: Path) -> None:
     """Check that ProRes with 0 for the colours in its frame headers measures like the original.
 
