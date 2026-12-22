@@ -44,6 +44,10 @@ if TYPE_CHECKING:
 # muxers write a colr atom only when the primaries, transfer and matrix are all set.
 TAG_BT709 = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
 
+# The matrices, by ffprobe's names, from which every ffmpeg converts to Rec.709's: those of BT.601 (the first two),
+# SMPTE 240M, FCC and BT.2020.
+_CONVERTED_MATRICES = ("smpte170m", "bt470bg", "smpte240m", "fcc", "bt2020nc")
+
 # Container colour tags for Rec.709 video, for stream copies (which pass no filter), such as the join of segments.
 BT709_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
 
@@ -698,8 +702,29 @@ def _holds_luma(out: str, n: int, height: int, width: int) -> bool:
     return a.shape == (n, height, width) and a.dtype == np.uint16
 
 
+def _luma_filter(path: str | os.PathLike) -> str:
+    """Return the ffmpeg filter that gives the luma of a video as limited-range Rec.709 video stores it.
+
+    It converts RGB, full range, and the matrices in ``_CONVERTED_MATRICES``, by the tag of the first frame, which is
+    what ffmpeg goes by. Any other video keeps the luma it stores. ffmpeg would take video without a tag for BT.601,
+    but it is mostly Rec.709 that lost its tag, and an untagged copy should measure like the original. The tag can also
+    be one that ffmpeg refuses to convert, as in ProRes video whose header leaves the matrix at 0.
+
+    """
+    span = ["-select_streams", _VIDEO, "-read_intervals", f"%+#{_START}"]
+    args = ["ffprobe", "-v", "error", *span, "-show_entries", "frame=color_space", "-of", "json", _ffmpeg_name(path)]
+    data = json.loads(subprocess.run(args, capture_output=True, text=True, check=False).stdout or "{}")
+    if any(frame.get("color_space") in _CONVERTED_MATRICES for frame in data.get("frames", [])[:1]):
+        return "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd"
+    return "scale=in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv"
+
+
 def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, height: int, first: int, n: int) -> None:
     """Cache the luma of frames ``first .. first+n-1`` as 10-bit values in a .npy file, shape (n, H, W) uint16.
+
+    The values are those of limited-range Rec.709 video, black being 64 and white 940. Other video, as many phones and
+    cameras record it, is converted to them, so that it compares with what ``stabilize`` writes of it (see
+    :func:`_luma_filter`).
 
     Skipped when ``out`` is at least as new as the modification and change times of ``path`` and holds an array
     of that shape and type. A copy can preserve the modification time but updates the change time. ``out`` gets the time
@@ -725,7 +750,7 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
         arr = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.uint16, shape=(n, height, width))
         begun = os.stat(tmp).st_mtime_ns  # by the clock of the cache's disk, as the time of any file there
         # setpts restarts the timestamps after the cut; without it ffmpeg pads the gap with copies of the first frame
-        vf = ["-vf", f"trim=start_frame={first},setpts=PTS-STARTPTS"] if first else []
+        cut = f"trim=start_frame={first},setpts=PTS-STARTPTS," if first else ""
         p = subprocess.Popen(
             [
                 "ffmpeg",
@@ -736,7 +761,8 @@ def decode_luma(path: str | os.PathLike, out: str | os.PathLike, width: int, hei
                 "-map",
                 f"0:{_VIDEO}",
                 *_ANY_ERROR_RATE,
-                *vf,
+                "-vf",
+                f"{cut}{_luma_filter(path)}",
                 "-fps_mode",
                 "passthrough",
                 "-frames:v",

@@ -154,8 +154,8 @@ comfyui-video-denoise --version
   phones and screens), and REF's sound is copied as it is, from REF's first frame on, so after a gap in REF's timestamps
   the picture runs ahead of the sound. With `--max-frames N` above zero, longer sound is cut at an audio packet boundary
   near the end of the picture. Shorter sound leaves the remaining frames silent.
-  OUT is Rec.709 video with square pixels and without fields, and nothing is converted to that: convert HDR video,
-  deinterlace interlaced video and scale video with other pixels (DV, HDV, DVD) first.
+  OUT is limited-range Rec.709 video with square pixels and without fields. Full-range and BT.601 video is converted.
+  Convert HDR video, deinterlace interlaced video and scale video with other pixels (DV, HDV, DVD) yourself first.
   If it is interrupted, run the same command again: it continues after its last complete segment. A rerun with another
   `--radius`, `--sigma`, `--flow-scale`, `--max-frames` or encoder, or after SRC or REF has changed, stops with an
   error that names the setting (`frames` for `--max-frames`) or the file, as its frames would not match the finished
@@ -244,8 +244,10 @@ comfyui-video-denoise --version
   command is killed, they end too.
 - **Threads in `identity`:** each of its two face models runs on as many threads as the CPUs the command may use (all
   of them, or the ones `taskset` allows), at most 16.
-- **Report of `evaluate`:** a version's change against the reference reads n/a where it cannot be computed: where the
-  reference's value is 0, or either value is NaN.
+- **Report of `evaluate`:** the values are 8-bit levels of limited-range Rec.709 luma. RGB, full-range video and video
+  tagged with another colour matrix (BT.601, BT.2020) are converted to it; video without such a tag is taken for
+  Rec.709. A version's change against the reference reads n/a where it cannot be computed: where the reference's value
+  is 0, or either value is NaN.
 - **`review`:** the first video is the reference panel, and its frame rate is used for all panels. `ab` and `split`
   take exactly two videos, `sbs` two or more. `split` divides the picture in the middle; `grid` shows a centred crop
   of half the frame size from every video. Without `--frames`, every video plays from its `@FIRST` frame to its end
