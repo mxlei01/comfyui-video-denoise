@@ -257,6 +257,8 @@ def _packet_times(path: str | os.PathLike) -> tuple[list[float], list[float], fl
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
         assert process.stdout is not None
         for line in process.stdout:
+            if "," not in line:  # ffprobe 5.1 prints an empty line for the side data of a transport stream's packet
+                continue
             pts, dts, duration, flags = line.split(",")[:4]
             if "D" in flags:
                 continue

@@ -379,6 +379,21 @@ def test_probe_gives_the_average_rate_of_frames_that_come_unevenly(tmp_path: Pat
     assert float(Fraction(probe(clip).fps)) == pytest.approx(30, rel=0.03)
 
 
+def test_probe_passes_over_the_empty_lines_of_ffprobe_5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check a transport stream with an ffprobe that ends each packet's side data with an empty line, as 5.1 does."""
+    clip, ffprobe = tmp_path / "clip.ts", tmp_path / "bin" / "ffprobe"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=2", "-vf", "select='mod(n,5)'"]
+    encode = ["-fps_mode", "passthrough", "-c:v", "libx264"]
+    subprocess.run(["ffmpeg", "-v", "error", *source, *encode, str(clip)], check=True)
+    info = probe(clip)
+    assert float(Fraction(info.fps)) == pytest.approx(24, rel=0.02)
+    ffprobe.parent.mkdir()
+    ffprobe.write_text(f"""#!/bin/sh\n'{shutil.which("ffprobe")}' "$@" | awk '{{print}} /,/ {{print ""}}'\n""")
+    ffprobe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{ffprobe.parent}{os.pathsep}{os.environ['PATH']}")
+    assert probe(clip) == info
+
+
 def test_probe_judges_the_rate_by_the_whole_video(tmp_path: Path) -> None:
     """Check a clip like a recording of a screen, with 25 seconds at a sixth of its rate near the start.
 
