@@ -81,16 +81,6 @@ environments = [
     "sys_platform == 'darwin'",
 ]
 
-# torch with CUDA 13.0 on Linux; PyPI everywhere else.
-[[tool.uv.index]]
-name = "pytorch-cu130"
-url = "https://download.pytorch.org/whl/cu130"
-explicit = true
-
-[tool.uv.sources]
-torch = [{ index = "pytorch-cu130", marker = "sys_platform == 'linux'" }]
-torchvision = [{ index = "pytorch-cu130", marker = "sys_platform == 'linux'" }]
-
 [tool.ruff]
 line-length = 120
 target-version = "py312"

@@ -91,13 +91,10 @@ A clone inside the project's folder would become a workspace member instead, whi
 With pip, in the clone's root: `python -m pip install .`, or `python -m pip install ".[all]"` with every extra. pip
 also installs the wheel that `make build` writes to `dist/`.
 
-Which torch you get depends on how the package is installed:
-- In a clone of the repository, uv takes torch and torchvision on Linux from the PyTorch CUDA 13.0 index that
-  `pyproject.toml` names in `[tool.uv.sources]`.
-- A uv project that adds the package from a path or from git, as above and in the ComfyUI section, inherits that
-  setting on Linux: it gets the CUDA 13.0 build of torch too, which needs a driver that supports CUDA 13.
-- pip ignores that setting and installs whatever torch it resolves. A built wheel, from PyPI or `make build`, asks for
-  plain `torch` and `torchvision`, so pip and uv resolve them from the installing environment's package indexes.
+However it is installed, the package asks for plain `torch` and `torchvision`, so pip and uv take them from the
+installing environment's package indexes. On Linux, PyPI's torch is a CUDA 13 build, which needs an NVIDIA driver of
+version 580 or newer to use the GPU. For another build, name one of PyTorch's own indexes in your project, as
+[uv's guide to PyTorch](https://docs.astral.sh/uv/guides/integration/pytorch/) shows.
 
 ## Use it in ComfyUI
 
@@ -350,7 +347,7 @@ In a clone of the repository, on Linux x86_64 or on macOS with Apple silicon (`u
 where uv refuses to set up the environment):
 
 ```bash
-make dev           # uv sync --all-extras: Python 3.13, torch + torchvision from the CUDA 13.0 index on Linux
+make dev           # uv sync --all-extras: Python 3.13, every extra, the dev tools (torch on Linux is a CUDA build)
 make check         # every gate below, without changing files
 make lint          # ruff check (E, F, PL, D, C90, I, PT, ANN; line length 120)
 make format        # ruff import sorting + ruff format (format-check only checks)
